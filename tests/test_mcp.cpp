@@ -35,7 +35,7 @@ public:
     QByteArray sent;
 
     QList<mcp::SessionInfo> sessions() const override {
-        return {{7, QStringLiteral("COM4"), QStringLiteral("serial"), true, access, {}}};
+        return {{7, QStringLiteral("COM4"), QStringLiteral("serial"), true, access, {}, {}}};
     }
     bool text(int id, std::int64_t from, int maxLines, mcp::Text &out) const override {
         if (id != 7) return false;
@@ -160,7 +160,7 @@ TEST(Mcp, InitializeAndListTools) {
     QJsonObject tools;
     protocol.handle({{QStringLiteral("id"), 2}, {QStringLiteral("method"), QStringLiteral("tools/list")}},
                     [&](const QJsonObject &r) { tools = r; });
-    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 14);
+    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 18);
 }
 
 TEST(Mcp, ListReadAndSend) {
@@ -519,7 +519,7 @@ public:
     QList<mcp::SessionInfo> sessions() const override {
         QList<mcp::SessionInfo> list;
         for (auto it = panes.cbegin(); it != panes.cend(); ++it) {
-            list << mcp::SessionInfo{it.key(), it->title, QStringLiteral("ssh"), true, it->access, vaults.value(it.key())};
+            list << mcp::SessionInfo{it.key(), it->title, QStringLiteral("ssh"), true, it->access, vaults.value(it.key()), QString()};
         }
         return list;
     }

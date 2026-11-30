@@ -1,6 +1,9 @@
 // Copyright 2026 FastShell contributors. Apache-2.0.
 #include "app/McpProtocol.h"
 
+#include "app/BootRecovery.h"
+#include "app/SerialTools.h"
+
 #include <algorithm>
 #include <iterator>
 
@@ -24,7 +27,7 @@ namespace {
 
 constexpr int MaxReadLines = 2000;
 constexpr int MaxLineLength = 1024;
-constexpr int MaxCommands = 50;
+constexpr int MaxCommands = 100;
 
 const QRegularExpression &passwordPattern() {
     // "Password:", "admin@10.0.0.1's password:", "Enter passphrase for key...:",
@@ -39,7 +42,7 @@ const QRegularExpression &secretPattern() {
     // keyword [type digit] value...: the rest of the line is masked (the value
     // may follow a type word: "secret sha256 xxx", "key 7 xxx").
     static const QRegularExpression re(
-        QStringLiteral(R"(\b(password|passwd|passphrase|secret|community|key-string|pre-shared-key|psk|mot de passe|key(?=\s+(?!generate\b|chain\b|zeroize\b)))(\s*[:=]\s*|\s+)((?:\d{1,2}\s+)?)(\S.*))"),
+        QStringLiteral(R"(\b(password|passwd|passphrase|secret|community|key-string|pre-shared-key|psk|mot de passe|key(?=\s+(?!generate\b|chain\b|zeroize\b|to\b|is\b|was\b|will\b|size\b|length\b|modulus\b|pair\b|type\b|of\b|for\b|in\b|on\b|and\b|or\b|the\b|press\b|exchange\b|from\b|with\b)))(\s*[:=]\s*|\s+)((?:\d{1,2}\s+)?)(\S.*))"),
         QRegularExpression::CaseInsensitiveOption);
     return re;
 }
@@ -118,6 +121,8 @@ QJsonArray toolList() {
                      {QStringLiteral("commands"), arrayOfStrings(QStringLiteral("Command lines, without Enter."))},
                      {QStringLiteral("stop_on_error"), prop("boolean", QStringLiteral("Default true."))},
                      {QStringLiteral("wait_seconds"), wait},
+                     {QStringLiteral("logs"), prop("boolean", QStringLiteral("Keep the console log messages (%LINK-3-UPDOWN...) "
+                                                                             "that the device prints in the middle; default false: hidden."))},
                      {QStringLiteral("filter"), filter}},
                     {QStringLiteral("session"), QStringLiteral("commands")})),
         tool("run_on_sessions",
@@ -131,6 +136,8 @@ QJsonArray toolList() {
                      {QStringLiteral("commands"), arrayOfStrings(QStringLiteral("Command lines, without Enter."))},
                      {QStringLiteral("stop_on_error"), prop("boolean", QStringLiteral("Default true (per terminal)."))},
                      {QStringLiteral("wait_seconds"), wait},
+                     {QStringLiteral("logs"), prop("boolean", QStringLiteral("Keep the console log messages (%LINK-3-UPDOWN...) "
+                                                                             "that the device prints in the middle; default false: hidden."))},
                      {QStringLiteral("filter"), filter}},
                     {QStringLiteral("sessions"), QStringLiteral("commands")})),
         tool("send_line",
@@ -138,6 +145,8 @@ QJsonArray toolList() {
              schema({{QStringLiteral("session"), session},
                      {QStringLiteral("text"), prop("string", QStringLiteral("The command, one line."))},
                      {QStringLiteral("wait_seconds"), wait},
+                     {QStringLiteral("logs"), prop("boolean", QStringLiteral("Keep the console log messages (%LINK-3-UPDOWN...) "
+                                                                             "that the device prints in the middle; default false: hidden."))},
                      {QStringLiteral("filter"), filter}},
                     {QStringLiteral("session"), QStringLiteral("text")})),
         tool("help",
@@ -149,7 +158,8 @@ QJsonArray toolList() {
                     {QStringLiteral("session"), QStringLiteral("text")})),
         tool("send_keys",
              QStringLiteral("Keys without Enter. Named keys: enter, tab, space, esc, backspace, delete, up, down, left, "
-                            "right, home, end, pageup, pagedown, ctrl+a ... ctrl+z. Other strings are typed as text."),
+                            "right, home, end, pageup, pagedown, ctrl+a ... ctrl+z. Other strings are typed as text. "
+                            "\"break\" alone sends one serial BREAK (the user confirms; to catch a boot, use boot_interrupt)."),
              schema({{QStringLiteral("session"), session},
                      {QStringLiteral("keys"), arrayOfStrings(QStringLiteral("Keys in order."))},
                      {QStringLiteral("wait_seconds"), prop("number", QStringLiteral("Default 1."))}},
@@ -161,13 +171,37 @@ QJsonArray toolList() {
                             "read_output new_only=true to see the result. Without a linked account, use wait_for_user."),
              schema({{QStringLiteral("session"), session}}, {QStringLiteral("session")})),
         tool("wait_for_user",
-             QStringLiteral("When the device asks for a password (or anything only the user may type): shows the "
-                            "message in FastShell and waits until the user has answered, then returns the new "
-                            "output. Use it instead of polling read_output."),
+             QStringLiteral("When the device asks for a password (or the user must type or do something: plug a "
+                            "cable, press a button): shows the message in FastShell and waits until the user has "
+                            "answered (password prompt gone, or new output ending on a prompt, or the 'until' text), "
+                            "then returns the new output. Use it instead of polling read_output."),
              schema({{QStringLiteral("session"), session},
                      {QStringLiteral("message"), prop("string", QStringLiteral("What the user should do, short."))},
+                     {QStringLiteral("until"), prop("string", QStringLiteral("Optional regex (case-insensitive) to wait for in "
+                                                                             "the new output, e.g. 'User Name:|#\\s*$'."))},
                      {QStringLiteral("timeout_seconds"), prop("number", QStringLiteral("Default 180, max 900."))}},
                     {QStringLiteral("session")})),
+        tool("wait_for",
+             QStringLiteral("Waits until a text shows in the new output of a terminal (regex, case-insensitive), "
+                            "without typing anything: the end of a boot ('Press RETURN|User Name:|configuration "
+                            "dialog'), a reload, a copy... Returns the new output. Cheaper than polling read_output."),
+             schema({{QStringLiteral("session"), session},
+                     {QStringLiteral("until"), prop("string", QStringLiteral("Regex to wait for."))},
+                     {QStringLiteral("timeout_seconds"), prop("number", QStringLiteral("Default 180, max 900."))},
+                     {QStringLiteral("filter"), filter}},
+                    {QStringLiteral("session"), QStringLiteral("until")})),
+        tool("serial",
+             QStringLiteral("Serial console line of a terminal, changed live without closing it (the COM port stays "
+                            "open). action=status: port and settings. action=set: baud_rate (9600 Cisco IOS, 115200 "
+                            "Catalyst 1200/1300, FS...). action=detect: tries the usual speeds (Enter at each) until the "
+                            "device answers in clear text; use it when the output is garbled (list_sessions and "
+                            "read_output say GARBLED)."),
+             schema({{QStringLiteral("session"), session},
+                     {QStringLiteral("action"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                                            {QStringLiteral("enum"), QJsonArray{QStringLiteral("status"), QStringLiteral("set"),
+                                                                                                QStringLiteral("detect")}}}},
+                     {QStringLiteral("baud_rate"), prop("integer", QStringLiteral("set: 1200 to 921600."))}},
+                    {QStringLiteral("session"), QStringLiteral("action")})),
         tool("list_saved_sessions",
              QStringLiteral("Saved FastShell sessions Claude may open (name, folder, type, target)."),
              schema({{QStringLiteral("filter"), prop("string", QStringLiteral("Optional text to search in names, "
@@ -208,6 +242,30 @@ QJsonArray toolList() {
                      {QStringLiteral("folder"), prop("string", QStringLiteral("start: folder of this PC to share (read only)."))},
                      {QStringLiteral("timeout_seconds"), prop("number", QStringLiteral("wait: default 600, max 1800."))}},
                     {QStringLiteral("action")})),
+        tool("boot_interrupt",
+             QStringLiteral("Interrupts a device's boot on a console, for a password recovery or a factory reset: sends a "
+                            "serial BREAK (or a key) every 0.5 s until a boot loader prompt shows (rommon >, switch:, "
+                            "loader>, Startup Menu...) or the timeout. Start it, and tell the user to power-cycle the device "
+                            "now. method: break (Cisco routers, serial only), ctrl+^ (Ctrl+Shift+6: Catalyst 1200/1300), esc (CBS), enter, ctrl+b, "
+                            "ctrl+c, space, or wait (send nothing: the user holds the Mode button of a Catalyst). The user "
+                            "always confirms: it stops a running device. See recovery_procedure for the next steps."),
+             schema({{QStringLiteral("session"), session},
+                     {QStringLiteral("method"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                                                            {QStringLiteral("enum"), QJsonArray{QStringLiteral("break"), QStringLiteral("esc"),
+                                                                                                QStringLiteral("ctrl+^"),
+                                                                                                QStringLiteral("enter"), QStringLiteral("ctrl+b"),
+                                                                                                QStringLiteral("ctrl+c"), QStringLiteral("space"),
+                                                                                                QStringLiteral("wait")}}}},
+                     {QStringLiteral("until"), prop("string", QStringLiteral("Optional regex (case-insensitive) of the prompt to "
+                                                                             "wait for; default: the usual boot loader prompts."))},
+                     {QStringLiteral("timeout_seconds"), prop("number", QStringLiteral("Default 120, max 300."))}},
+                    {QStringLiteral("session")})),
+        tool("recovery_procedure",
+             QStringLiteral("Step-by-step password recovery / factory reset procedures for network devices (Cisco ISR "
+                            "routers, Catalyst 2960/3560/9000, Catalyst 1200/1300 and CBS...). Without id: the list. With "
+                            "id: the steps, the exact commands and what the device shows. Commands with <placeholders> "
+                            "are typed by the user."),
+             schema({{QStringLiteral("id"), prop("string", QStringLiteral("Procedure id from the list."))}}, {})),
     };
 }
 
@@ -253,7 +311,10 @@ const QString &instructions() {
         "Passwords are never shown and never typed by Claude: write the exact commands with <placeholders> for "
         "the user. When a device asks to log in, call vault_login if list_sessions shows vault=\"...\" for it "
         "(FastShell types the saved account), otherwise wait_for_user. To send a file (firmware) from the "
-        "PC to a device, use file_server.");
+        "PC to a device, use file_server. Serial consoles: when the output is GARBLED, call serial action=detect "
+        "(9600 for Cisco IOS, 115200 for Catalyst 1200/1300); to wait for a boot or a reload, use wait_for "
+        "instead of polling. Lost password or factory reset: read recovery_procedure, then "
+        "boot_interrupt while the user power-cycles the device.");
     return text;
 }
 
@@ -284,11 +345,18 @@ bool isCommandPrompt(const QString &line) {
 
 bool isErrorLine(const QString &line) {
     static const QRegularExpression re(
-        QStringLiteral(R"(^\s*(%\s*(invalid|incomplete|ambiguous|unknown|unrecognized|error|bad)|unknown command|)"
+        QStringLiteral(R"(^\s*(%\s*(invalid|incomplete|ambiguous|unknown|unrecognized|error|bad|wrong|not supported)|unknown command|)"
                        R"(invalid (input|command|parameter|argument)|incomplete command|ambiguous command|error[: ]|)"
                        R"(syntax error|command (rejected|not found|failed)|unrecognized command)|is not recognized as|)"
                        R"(n'est pas reconnu|command not found$|commandnotfoundexception)"),
         QRegularExpression::CaseInsensitiveOption);
+    return re.match(line).hasMatch();
+}
+
+bool isLogLine(const QString &line) {
+    static const QRegularExpression re(QStringLiteral(
+        R"(^\s*\*?\s*((\w{3}\s+\d{1,2}|\d{1,2}-\w{3}-\d{4})\s+(\d{4}\s+)?\d{1,2}:\d{2}:\d{2}(\.\d+)?(\s+[A-Z]{3,4})?:?\s+)?)"
+        R"(%[A-Z0-9][A-Z0-9_]*-([0-7]|[A-Z])-[A-Za-z0-9_]+:)"));
     return re.match(line).hasMatch();
 }
 
@@ -331,7 +399,14 @@ QString formatOutput(const QStringList &input, const Format &format) {
     lines.reserve(input.size());
     const QString command = format.command.trimmed();
     bool first = true;
-    for (const QString &raw : input) {
+    int logs = 0;
+    for (qsizetype n = 0; n < input.size(); ++n) {
+        const QString &raw = input.at(n);
+        // Console messages in the middle of an output (never the prompt line).
+        if (format.hideLogs && n + 1 < input.size() && isLogLine(raw)) {
+            ++logs;
+            continue;
+        }
         QString line = maskSecrets(raw);
         while (!line.isEmpty() && line.back().isSpace()) line.chop(1);
         if (first && !command.isEmpty() && line.endsWith(command)) {  // the echoed command
@@ -345,6 +420,11 @@ QString formatOutput(const QStringList &input, const Format &format) {
         lines << (t.isEmpty() ? QString() : line);
     }
     while (!lines.isEmpty() && lines.last().isEmpty()) lines.removeLast();
+    if (logs > 0) {
+        const QString note = QStringLiteral("[%1 console log message(s) hidden: logs=true to see them]").arg(logs);
+        if (lines.isEmpty()) lines << note;
+        else lines.insert(lines.size() - 1, note);  // before the prompt
+    }
 
     if (!format.filter.isEmpty()) {
         const QRegularExpression re(format.filter, QRegularExpression::CaseInsensitiveOption);
@@ -386,6 +466,8 @@ struct Protocol::Wait {
     qint64 lastChange = 0;
     int waitMs = 0;
     bool untilPromptGone = false;
+    bool startedAtPassword = false;  // wait_for_user started at a password prompt
+    QRegularExpression until;        // wait_for: text to wait for (invalid = none)
     std::function<void(const QString &, const QStringList &, bool)> done;
 };
 
@@ -441,6 +523,8 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
             if (!s.running) line += QStringLiteral(" DISCONNECTED");
             if (!prompt.isEmpty()) line += QStringLiteral(" prompt=\"%1\"").arg(prompt.left(80));
             if (!s.vault.isEmpty()) line += QStringLiteral(" vault=\"%1\"").arg(s.vault);
+            if (!s.detail.isEmpty()) line += QStringLiteral(" line=\"%1\"").arg(s.detail);
+            if (s.kind == QLatin1String("serial") && serialtools::looksGarbled(prompt)) line += QStringLiteral(" GARBLED");
             if (isPasswordPrompt(prompt)) line += QStringLiteral(" WAITING_FOR_PASSWORD");
             out << line;
         }
@@ -514,6 +598,20 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         return;
     }
 
+    if (name == QLatin1String("recovery_procedure")) {
+        const QString id = args.value(QStringLiteral("id")).toString();
+        if (id.isEmpty()) {
+            QStringList out{QStringLiteral("id: name (models) - boot interruption")};
+            for (const recovery::Procedure &p : recovery::procedures()) {
+                out << QStringLiteral("%1: %2 (%3) - %4").arg(p.id, p.name, p.models, recovery::interruptName(p.interrupt));
+            }
+            return done(toolText(out.join(QLatin1Char('\n'))));
+        }
+        const recovery::Procedure *p = recovery::findProcedure(id);
+        if (!p) return done(toolError(QStringLiteral("Unknown procedure \"%1\": call recovery_procedure without id.").arg(id.left(60))));
+        return done(toolText(recovery::describe(*p)));
+    }
+
     // --- tools on a session ---
     const int session = args.value(QStringLiteral("session")).toInt(-1);
     const QList<SessionInfo> all = m_host->sessions();
@@ -545,7 +643,24 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         if (!t.lines.isEmpty() && isPasswordPrompt(t.lines.last())) {
             out += QStringLiteral("\n[Password prompt: call wait_for_user.]");
         }
+        if (info->kind == QLatin1String("serial") && serialtools::looksGarbled(t.lines.mid(std::max<qsizetype>(0, t.lines.size() - 4)).join(QLatin1Char(' ')))) {
+            out += QStringLiteral("\n[GARBLED: wrong serial speed? Call serial action=detect.]");
+        }
         done(toolText(out));
+        return;
+    }
+
+    if (name == QLatin1String("wait_for")) {
+        const QString until = args.value(QStringLiteral("until")).toString();
+        const QRegularExpression re(until, QRegularExpression::CaseInsensitiveOption);
+        if (until.isEmpty() || until.size() > 200 || !re.isValid()) return done(toolError(QStringLiteral("Give a valid until regex.")));
+        const int waitMs = int(std::clamp(args.value(QStringLiteral("timeout_seconds")).toDouble(180), 1.0, 900.0) * 1000);
+        waitFor(session, re, waitMs, [done, format](const QString &error, const QStringList &lines, bool finished) {
+            if (!error.isEmpty()) return done(toolError(error));
+            QString out = formatOutput(lines, format);
+            if (!finished) return done(toolError(QStringLiteral("[Not seen before the timeout.]\n") + out));
+            done(toolText(out));
+        });
         return;
     }
 
@@ -574,7 +689,8 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
 
     const bool writes = name == QLatin1String("send_line") || name == QLatin1String("run_commands") ||
                         name == QLatin1String("send_keys") || name == QLatin1String("help") ||
-                        name == QLatin1String("wait_for_user");
+                        name == QLatin1String("wait_for_user") || name == QLatin1String("boot_interrupt") ||
+                        name == QLatin1String("serial");
     if (!writes) {
         done(toolError(QStringLiteral("Unknown tool %1.").arg(name)));
         return;
@@ -588,13 +704,18 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         const int waitMs = int(std::clamp(args.value(QStringLiteral("timeout_seconds")).toDouble(180), 1.0, 900.0) * 1000);
         QString message = args.value(QStringLiteral("message")).toString().left(200);
         if (message.isEmpty()) message = QStringLiteral("Claude is waiting for you to type in this console.");
+        const QString until = args.value(QStringLiteral("until")).toString();
+        const QRegularExpression re(until, QRegularExpression::CaseInsensitiveOption);
+        if (until.size() > 200 || (!until.isEmpty() && !re.isValid())) return done(toolError(QStringLiteral("Invalid until regex.")));
         m_host->attention(session, message);
-        sendAndWait(session, {}, waitMs, true, [done, format](const QString &error, const QStringList &lines, bool finished) {
+        auto finish = [done, format](const QString &error, const QStringList &lines, bool finished) {
             if (!error.isEmpty()) return done(toolError(error));
             QString out = formatOutput(lines, format);
             if (!finished) out = QStringLiteral("[The user has not answered yet.]\n") + out;
             done(toolText(out));
-        });
+        };
+        if (!until.isEmpty()) waitFor(session, re, waitMs, finish);
+        else sendAndWait(session, {}, waitMs, true, finish);
         return;
     }
 
@@ -603,6 +724,22 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
                                       "the tab > Claude access).")));
         return;
     }
+    if (name == QLatin1String("serial")) {
+        if (info->kind != QLatin1String("serial")) return done(toolError(QStringLiteral("Not a serial console.")));
+        const QString action = args.value(QStringLiteral("action")).toString();
+        if (action == QLatin1String("status")) return serialTool(session, args, done);
+        auto go = [this, session, args, done](bool ok) {
+            if (!ok) return done(toolError(QStringLiteral("The user refused.")));
+            serialTool(session, args, done);
+        };
+        const QString what = action == QLatin1String("set")
+                                 ? QStringLiteral("[Serial speed: %1]").arg(args.value(QStringLiteral("baud_rate")).toInt())
+                                 : QStringLiteral("[Detect the serial speed: tries 9600, 115200... with Enter at each]");
+        if (info->access == Access::Ask) m_host->approve(session, what, go);
+        else go(true);
+        return;
+    }
+
     const bool password = atPasswordPrompt(session);
     const double defaultWait = name == QLatin1String("send_keys") ? 1 : 10;
     const int waitMs = int(std::clamp(args.value(QStringLiteral("wait_seconds")).toDouble(defaultWait), 0.0, 120.0) * 1000);
@@ -628,9 +765,59 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         return;
     }
 
+    // A BREAK or a boot interruption stops a running device: always confirmed,
+    // even with full access. Sent even at a password prompt (nothing is typed).
+    const QString breakDenied = QStringLiteral("BREAK needs a serial console (this session is %1).").arg(info->kind);
+    if (name == QLatin1String("boot_interrupt")) {
+        recovery::Interrupt method = recovery::Interrupt::Break;
+        const QString methodName = args.value(QStringLiteral("method")).toString(QStringLiteral("break"));
+        if (!recovery::parseInterrupt(methodName, &method)) {
+            return done(toolError(QStringLiteral("method must be break, ctrl+^, esc, enter, ctrl+b, ctrl+c, space or wait.")));
+        }
+        if (method == recovery::Interrupt::Break && info->kind != QLatin1String("serial")) return done(toolError(breakDenied));
+        const QByteArray bytes = recovery::interruptBytes(method);
+        if (password && !bytes.isEmpty() && !isLeaveKey(bytes)) return done(toolError(passwordError));
+        const QString until = args.value(QStringLiteral("until")).toString();
+        if (until.size() > 200 || (!until.isEmpty() && !QRegularExpression(until).isValid())) {
+            return done(toolError(QStringLiteral("Invalid until regex.")));
+        }
+        const int timeoutMs = int(std::clamp(args.value(QStringLiteral("timeout_seconds")).toDouble(120), 1.0, 300.0) * 1000);
+        const QString what =
+            method == recovery::Interrupt::None
+                ? QStringLiteral("Wait up to %1 s for the boot loader prompt (nothing is sent).").arg(timeoutMs / 1000)
+                : QStringLiteral("Interrupt the boot: %1 every %2 s for up to %3 s, until the boot loader prompt. "
+                                 "A running device stops: power-cycle it now.")
+                      .arg(method == recovery::Interrupt::Break ? QStringLiteral("BREAK") : recovery::interruptName(method))
+                      .arg(interruptIntervalMs / 1000.0)
+                      .arg(timeoutMs / 1000);
+        auto go = [this, session, method, until, timeoutMs, done](bool ok) {
+            if (!ok) return done(toolError(QStringLiteral("The user refused.")));
+            interruptBoot(session, int(method), until, timeoutMs, done);
+        };
+        if (method == recovery::Interrupt::None) go(true);
+        else m_host->approve(session, what, go);
+        return;
+    }
+
     if (name == QLatin1String("send_keys")) {
         const QJsonArray keys = args.value(QStringLiteral("keys")).toArray();
         if (keys.isEmpty() || keys.size() > 64) return done(toolError(QStringLiteral("Give between 1 and 64 keys.")));
+        const bool hasBreak = std::any_of(keys.cbegin(), keys.cend(), [](const QJsonValue &v) {
+            return v.toString().trimmed().compare(QLatin1String("break"), Qt::CaseInsensitive) == 0;
+        });
+        if (hasBreak) {
+            if (keys.size() != 1) return done(toolError(QStringLiteral("Send \"break\" alone.")));
+            if (info->kind != QLatin1String("serial")) return done(toolError(breakDenied));
+            m_host->approve(session, QStringLiteral("<BREAK> (a running device may stop)"), [this, session, waitMs, breakDenied, done](bool ok) {
+                if (!ok) return done(toolError(QStringLiteral("The user refused.")));
+                if (!m_host->sendBreak(session)) return done(toolError(breakDenied));
+                sendAndWait(session, {}, std::max(waitMs, 500), false, [done](const QString &error, const QStringList &lines, bool) {
+                    if (!error.isEmpty()) return done(toolError(error));
+                    done(toolText(QStringLiteral("[BREAK sent]\n") + formatOutput(lines, {})));
+                });
+            });
+            return;
+        }
         QByteArray data;
         QStringList parts;
         for (const QJsonValue &v : keys) {
@@ -678,6 +865,7 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     }
     if (password) return done(toolError(passwordError));
     const bool stopOnError = args.value(QStringLiteral("stop_on_error")).toBool(true);
+    format.hideLogs = !args.value(QStringLiteral("logs")).toBool(false);
     auto go = [this, session, commands, waitMs, stopOnError, format, done](bool ok) {
         if (!ok) return done(toolError(QStringLiteral("The user refused.")));
         runCommands(session, commands, 0, waitMs, stopOnError, format, QString(), done);
@@ -710,6 +898,7 @@ void Protocol::runOnSessions(const QJsonObject &args, const Done &done) {
     }
     // Each terminal gets its share of the output budget.
     format.maxChars = std::max(2000, 24000 / int(ids.size()));
+    format.hideLogs = !args.value(QStringLiteral("logs")).toBool(false);
     const bool stopOnError = args.value(QStringLiteral("stop_on_error")).toBool(true);
     const int waitMs = int(std::clamp(args.value(QStringLiteral("wait_seconds")).toDouble(10), 0.0, 120.0) * 1000);
 
@@ -810,6 +999,116 @@ void Host::openSavedMany(const QStringList &names, bool /*sideBySide*/,
     openNext(this, names, std::make_shared<QList<int>>(), done);
 }
 
+void Protocol::serialTool(int session, const QJsonObject &args, const Done &done) {
+    const QString action = args.value(QStringLiteral("action")).toString();
+    const int current = m_host->serialBaud(session);
+    if (current <= 0) return done(toolError(QStringLiteral("Not an open serial console.")));
+    if (action == QLatin1String("status")) {
+        for (const SessionInfo &s : m_host->sessions()) {
+            if (s.id == session) return done(toolText(QStringLiteral("Serial line: %1").arg(s.detail.isEmpty() ? QString::number(current) : s.detail)));
+        }
+        return done(toolText(QStringLiteral("Serial speed: %1").arg(current)));
+    }
+    if (action == QLatin1String("set")) {
+        const int baud = args.value(QStringLiteral("baud_rate")).toInt();
+        if (baud < 1200 || baud > 921600) return done(toolError(QStringLiteral("baud_rate must be 1200 to 921600.")));
+        if (!m_host->setSerialBaud(session, baud)) return done(toolError(QStringLiteral("The port refused %1 baud.").arg(baud)));
+        // Wake the console up at the new speed and show what it says.
+        sendAndWait(session, QByteArrayLiteral("\r"), 2000, false, [done, baud](const QString &error, const QStringList &lines, bool) {
+            if (!error.isEmpty()) return done(toolError(error));
+            const QString out = formatOutput(lines, {});
+            QString text = QStringLiteral("[Serial speed now %1.]\n").arg(baud) + out;
+            if (serialtools::looksGarbled(out)) text += QStringLiteral("\n[Still GARBLED: try serial action=detect.]");
+            done(toolText(text));
+        });
+        return;
+    }
+    if (action != QLatin1String("detect")) return done(toolError(QStringLiteral("action must be status, set or detect.")));
+    // Text after a mark: the line and column where the output was.
+    auto mark = std::make_shared<std::pair<std::int64_t, qsizetype>>(0, 0);
+    auto setMark = [this, session, mark] {
+        Text t;
+        if (m_host->text(session, -1, 1, t)) *mark = {t.cursorLine, t.lines.isEmpty() ? 0 : t.lines.last().size()};
+    };
+    auto since = [this, session, mark]() -> QString {
+        Text t;
+        if (!m_host->text(session, mark->first, 200, t) || t.lines.isEmpty()) return {};
+        QStringList lines = t.lines;
+        if (t.first == mark->first) lines.first() = lines.first().mid(mark->second);
+        return lines.join(QLatin1Char('\n'));
+    };
+    QList<int> candidates = serialtools::commonBaudRates();
+    candidates.removeAll(current);
+    candidates.prepend(current);  // the current speed first: maybe the device was only asleep
+    auto *detector = new serialtools::BaudDetector([this, session](int baud) { return m_host->setSerialBaud(session, baud); },
+                                                   [this, session](const QByteArray &data) { return m_host->send(session, data); },
+                                                   setMark, since, candidates, m_context.get());
+    detector->listenMs = baudListenMs;
+    QObject::connect(detector, &serialtools::BaudDetector::finished, m_context.get(),
+                     [this, session, detector, current, done](int baud, const QString &report) {
+                         detector->deleteLater();
+                         Text t;
+                         m_host->text(session, -1, 6, t);
+                         m_seen.insert(session, t.cursorLine);
+                         if (baud <= 0) {
+                             m_host->setSerialBaud(session, current);
+                             return done(toolError(QStringLiteral("[No speed gave a clear answer (%1). Back to %2. Check the "
+                                                                  "cable and that the device is on.]").arg(report).arg(current)));
+                         }
+                         done(toolText(QStringLiteral("[Serial speed detected: %1 (%2).]\n").arg(baud).arg(report) +
+                                       formatOutput(t.lines, {})));
+                     });
+    detector->start();
+}
+
+void Protocol::interruptBoot(int session, int methodValue, const QString &until, int timeoutMs, const Done &done) {
+    const auto method = recovery::Interrupt(methodValue);
+    Text before;
+    if (!m_host->text(session, -1, 1, before)) return done(toolError(QStringLiteral("This session is closed.")));
+    const std::int64_t start = before.cursorLine;
+    const QByteArray bytes = recovery::interruptBytes(method);
+    auto fire = [this, session, method, bytes]() -> bool {
+        if (method == recovery::Interrupt::Break) return m_host->sendBreak(session);
+        if (!bytes.isEmpty()) {
+            // Never type at a password prompt (Esc / Ctrl+C only leave it).
+            if (atPasswordPrompt(session) && !isLeaveKey(bytes)) return true;
+            return m_host->send(session, bytes);
+        }
+        Text t;
+        return m_host->text(session, -1, 1, t);  // wait: only check the session is there
+    };
+    auto tail = [this, session]() -> QStringList {
+        Text t;
+        m_host->text(session, -1, 6, t);
+        return t.lines;
+    };
+    const QRegularExpression pattern =
+        until.isEmpty() ? recovery::bootPromptPattern() : QRegularExpression(until, QRegularExpression::CaseInsensitiveOption);
+    auto *interrupter = new recovery::BootInterrupter(fire, tail, pattern, timeoutMs, m_context.get());
+    interrupter->intervalMs = interruptIntervalMs;
+    QObject::connect(interrupter, &recovery::BootInterrupter::finished, m_context.get(),
+                     [this, session, start, interrupter, method, done](bool matched, double seconds) {
+                         interrupter->deleteLater();
+                         Text out;
+                         if (!m_host->text(session, start, 40, out)) {
+                             return done(toolError(QStringLiteral("The session was closed during the boot interruption.")));
+                         }
+                         m_seen.insert(session, out.cursorLine);
+                         const QString what = method == recovery::Interrupt::None
+                                                  ? QStringLiteral("waited")
+                                                  : QStringLiteral("%1 x %2 sent").arg(interrupter->fired()).arg(recovery::interruptName(method));
+                         const QString head =
+                             matched ? QStringLiteral("[Boot loader prompt reached after %1 s (%2).]\n").arg(seconds, 0, 'f', 1).arg(what)
+                                     : QStringLiteral("[No boot loader prompt after %1 s (%2). Was the device power-cycled? "
+                                                      "Break only works early in the boot.]\n")
+                                           .arg(seconds, 0, 'f', 1)
+                                           .arg(what);
+                         const QString text = head + formatOutput(out.lines, {});
+                         done(matched ? toolText(text) : toolError(text));
+                     });
+    interrupter->start();
+}
+
 void Protocol::runCommands(int session, QStringList commands, int index, int waitMs, bool stopOnError, Format format,
                            QString result, const Done &done) {
     if (index >= commands.size()) return done(toolText(result));
@@ -861,6 +1160,22 @@ void Protocol::sendAndWait(int session, const QByteArray &data, int waitMs, bool
     wait->started = wait->lastChange = QDateTime::currentMSecsSinceEpoch();
     wait->waitMs = waitMs;
     wait->untilPromptGone = untilPromptGone;
+    wait->startedAtPassword = !before.lines.isEmpty() && isPasswordPrompt(before.lines.last());
+    wait->done = done;
+    poll(wait);
+}
+
+void Protocol::waitFor(int session, const QRegularExpression &until, int waitMs,
+                       const std::function<void(const QString &, const QStringList &, bool)> &done) {
+    Text before;
+    if (!m_host->text(session, -1, 1, before)) return done(QStringLiteral("This session is closed."), {}, false);
+    auto wait = std::make_shared<Wait>();
+    wait->session = session;
+    wait->start = before.cursorLine;
+    wait->revision = wait->lastRevision = before.revision;
+    wait->started = wait->lastChange = QDateTime::currentMSecsSinceEpoch();
+    wait->waitMs = waitMs;
+    wait->until = until;
     wait->done = done;
     poll(wait);
 }
@@ -878,9 +1193,22 @@ void Protocol::poll(const std::shared_ptr<Wait> &w) {
     const qint64 quiet = now - w->lastChange;
     const bool prompt = isCommandPrompt(cursor) && (t.cursorLine > w->start || w->untilPromptGone);
     bool finished;
-    if (w->untilPromptGone) {
-        finished = (changed || !isPasswordPrompt(cursor)) && !isPasswordPrompt(cursor) &&
-                   quiet >= (prompt ? promptSettleMs : settleMs);
+    if (w->until.isValid() && !w->until.pattern().isEmpty()) {
+        // wait_for: the text shows in the new output.
+        Text tail;
+        finished = false;
+        if (changed && m_host->text(w->session, w->start, 8, tail)) {
+            for (const QString &l : tail.lines) finished = finished || w->until.match(l).hasMatch();
+        }
+        if (finished && quiet < promptSettleMs) finished = false;  // let the line end
+    } else if (w->untilPromptGone && w->startedAtPassword) {
+        // The user typed the password: the prompt is gone and the output settled.
+        finished = !isPasswordPrompt(cursor) && quiet >= (prompt ? promptSettleMs : settleMs);
+    } else if (w->untilPromptGone) {
+        // The user does something else (types a command, plugs a cable...):
+        // wait for new output that ends on a prompt, quiet for a while.
+        finished = changed && !isPasswordPrompt(cursor) && t.cursorLine > w->start && quiet >= userSettleMs &&
+                   (isCommandPrompt(cursor) || quiet >= settleMs * 4);
     } else {
         finished = changed && (quiet >= settleMs || ((prompt || isPasswordPrompt(cursor)) && quiet >= promptSettleMs));
     }

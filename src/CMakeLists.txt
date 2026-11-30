@@ -66,6 +66,10 @@ qt_add_executable(fastshell WIN32 MACOSX_BUNDLE
     app/MainWindowVault.cpp
     app/Vault.h app/Vault.cpp
     app/VaultPanel.h app/VaultPanel.cpp
+    app/MainWindowRecovery.cpp
+    app/BootRecovery.h app/BootRecovery.cpp
+    app/RecoveryDialog.h app/RecoveryDialog.cpp
+    app/SerialTools.h app/SerialTools.cpp
     app/FileServerDialog.h app/FileServerDialog.cpp
     app/Updater.h app/Updater.cpp
     app/Icons.h

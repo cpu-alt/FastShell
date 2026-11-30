@@ -35,6 +35,7 @@
 
 class QObject;
 class QJsonValue;
+class QRegularExpression;
 
 namespace mcp {
 
@@ -49,6 +50,7 @@ struct SessionInfo {
     bool running = false;
     Access access = Access::Ask;
     QString vault;  // vault account Claude may log in with here (name), or empty
+    QString detail; // serial line settings ("COM4 9600 8N1"), or empty
 };
 
 struct SavedSession {
@@ -71,8 +73,12 @@ bool isPasswordPrompt(const QString &line);
 // The line looks like a device or shell prompt: "Switch#", "SW(config-if)#",
 // "user@host:~$", "PS C:\>", "[admin@fw] >".
 bool isCommandPrompt(const QString &line);
-// An error printed by the device: "% Invalid input", "Unknown command"...
+// An error printed by the device: "% Invalid input", "Unknown command",
+// "% Wrong number of parameters" (Catalyst 1200)...
 bool isErrorLine(const QString &line);
+// A syslog message printed on the console: "*Nov 30 08:21:30.675: %LINK-3-UPDOWN: ...",
+// "29-Nov-2026 18:34:27 %STP-W-PORTSTATUS: ...", "%SYS-5-CONFIG_I: ...".
+bool isLogLine(const QString &line);
 // Replaces secret values ("password 7 0822..", "secret 5 $1$..", "community
 // public", "key 7 xx", "Password: xyz") by ********.
 QString maskSecrets(const QString &line);
@@ -84,6 +90,7 @@ struct Format {
     QString command;  // echoed command line to drop
     QString filter;   // regular expression, lines kept
     int maxChars = 16000;
+    bool hideLogs = false;  // drop syslog messages (counted in a note)
 };
 // Masks, compacts, filters and caps terminal lines for Claude.
 QString formatOutput(const QStringList &lines, const Format &format);
@@ -134,6 +141,13 @@ public:
                             std::function<void(const QString &, bool)> done) {
         done(QStringLiteral("The file server is not available."), true);
     }
+    // Sends a serial BREAK. False if the pane is not an open serial line.
+    virtual bool sendBreak(int /*id*/) { return false; }
+    // Serial line of a pane: current speed (0 if the pane is not serial) and
+    // "COM4 9600 8N1" style settings.
+    virtual int serialBaud(int /*id*/) const { return 0; }
+    // Changes the speed of an open serial pane. False if refused.
+    virtual bool setSerialBaud(int /*id*/, int /*baud*/) { return false; }
 };
 
 class Protocol {
@@ -149,7 +163,10 @@ public:
 
     int settleMs = 700;       // output quiet this long = finished (no prompt seen)
     int promptSettleMs = 150; // ...when the device prompt is back
+    int userSettleMs = 1500;  // wait_for_user: quiet this long after the user typed
+    int baudListenMs = 1200;  // serial detect: listen this long at each speed
     int pollMs = 50;
+    int interruptIntervalMs = 500;  // boot_interrupt: one BREAK / key this often
 
     struct Wait;  // one command waiting for its output (McpProtocol.cpp)
 
@@ -164,6 +181,13 @@ private:
     bool atPasswordPrompt(int session) const;
     void runOnSessions(const QJsonObject &args, const Done &done);
     void notesTool(const QJsonObject &args, const Done &done);
+    // serial: status / set / detect.
+    void serialTool(int session, const QJsonObject &args, const Done &done);
+    // Waits until a regular expression shows in the new output.
+    void waitFor(int session, const QRegularExpression &until, int waitMs,
+                 const std::function<void(const QString &error, const QStringList &lines, bool finished)> &done);
+    // boot_interrupt, once the user agreed.
+    void interruptBoot(int session, int method, const QString &until, int timeoutMs, const Done &done);
 
     Host *m_host;
     std::unique_ptr<QObject> m_context;  // timers die with the protocol

@@ -141,6 +141,22 @@ private:
     vault::Store *m_vault = nullptr;
     QHash<const TerminalView *, QSet<QString>> m_vaultTyped;  // pane -> entry ids typed there
     VaultPanel *m_vaultPanel = nullptr;
+    bool sendBreak(int id) override;
+    int serialBaud(int id) const override;
+    bool setSerialBaud(int id, int baud) override;
+    // A serial session on a COM port already open in a tab: that tab takes the
+    // session's settings (speed...) instead of failing on a busy port.
+    bool reuseSerialTab(const SessionInfo &session);
+    // Tries the usual speeds until the console answers in clear text.
+    void detectSerialSpeed(TerminalView *view);
+
+    // Boot interruption and recovery procedures (MainWindowRecovery.cpp).
+    void addRecoveryMenu(QMenu *menu, TerminalView *view);
+    // Sends a BREAK (or a key) every 0.5 s until the boot loader prompt; a
+    // second call on the same pane stops it.
+    void toggleBootInterrupt(TerminalView *view, int method, const QString &until);
+    bool isInterruptingBoot(TerminalView *view) const;
+    void showRecovery(TerminalView *view);
 
     // Built-in TFTP / HTTP file server (MainWindowFiles.cpp).
     void createFileServer();

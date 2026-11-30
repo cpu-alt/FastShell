@@ -37,6 +37,12 @@ public:
     // Sends a BREAK (used by Cisco ROMMON, password recovery...).
     void sendBreak();
 
+    const SerialOptions &options() const { return m_options; }
+    // Changes the line settings of the open port (speed, bits, parity, stop
+    // bits, flow control, CR LF) without closing it. False if the port refuses.
+    bool applyOptions(const SerialOptions &options);
+    bool setBaudRate(qint32 baudRate);
+
 private:
     SerialOptions m_options;
     QSerialPort *m_port;

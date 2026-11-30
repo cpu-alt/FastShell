@@ -21,6 +21,7 @@
 #include "app/KeyMapper.h"
 #include "app/Style.h"
 #include "app/TextSafety.h"
+#include "net/SerialBackend.h"
 #include "widgets/ScrollBar.h"
 
 namespace {
@@ -685,6 +686,15 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
     const auto mods = event->modifiers();
     const bool shiftOnly = (mods & ~Qt::KeypadModifier) == Qt::ShiftModifier;
     const bool ctrlOnly = (mods & ~Qt::KeypadModifier) == Qt::ControlModifier;
+
+    // Ctrl+Pause (Ctrl+Break, seen as Key_Cancel on Windows) or Pause: serial BREAK,
+    // like PuTTY. It interrupts the boot of Cisco routers (ROMMON).
+    if (event->key() == Qt::Key_Cancel || event->key() == Qt::Key_Pause) {
+        if (auto *serial = qobject_cast<SerialBackend *>(m_backend); serial && !m_finished) {
+            serial->sendBreak();
+            return;
+        }
+    }
 
     // Copy / paste like Windows Terminal and MobaXterm: Ctrl+V pastes, Ctrl+C
     // copies when text is selected (otherwise it still interrupts), Ctrl+Insert copies.

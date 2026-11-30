@@ -44,6 +44,7 @@ d'installer quoi que ce soit.
 | **Tout dans une fenêtre** | SSH, Telnet, port série (consoles Cisco, FS…), bureau à distance RDP intégré dans un onglet, PowerShell, cmd, Git Bash, WSL. |
 | **Écran partagé** | Glisser une session, un onglet ou un panneau sur un terminal pour les mettre côte à côte, avec un aperçu « aimanté » comme Windows. Taper dans tous les panneaux à la fois. |
 | **Sessions bien rangées** | Dossiers, couleurs, étiquettes (CISCO, FS…), icône du système (Ubuntu, Windows Server, Fortinet…), utilisateurs partagés, connexion rapide `admin@10.0.0.1`. |
+| **Consoles série et recovery** | Vitesse série changée à chaud et détectée automatiquement, BREAK (Ctrl+Pause), interruption du démarrage jusqu'au ROMMON / `switch:`, procédures pas à pas de récupération de mot de passe et de remise à zéro (Cisco ISR, Catalyst 2960 / 9000 / 1200). |
 | **Fichiers** | Explorateur SFTP intégré : glisser-déposer depuis l'Explorateur Windows, transferts en parallèle. |
 | **Sécurité** | Mots de passe chiffrés par Windows (DPAPI), exports chiffrés en AES-256-GCM, mises à jour vérifiées par SHA-256. Voir [SECURITY.md](SECURITY.md). |
 | **Rapide** | Analyseur de terminal en C++20 (~100 Mio/s), rendu limité à la fréquence de l'écran, historique de 20 000 lignes. |

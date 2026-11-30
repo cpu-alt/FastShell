@@ -29,6 +29,11 @@ add_executable(fastshell_session_tests
     ${PROJECT_SOURCE_DIR}/src/app/McpStdioBridge.cpp
     ${PROJECT_SOURCE_DIR}/src/app/CloudTunnel.cpp
     ${PROJECT_SOURCE_DIR}/src/app/CloudTunnel.h
+    test_recovery.cpp
+    ${PROJECT_SOURCE_DIR}/src/app/BootRecovery.cpp
+    ${PROJECT_SOURCE_DIR}/src/app/SerialTools.cpp
+    ${PROJECT_SOURCE_DIR}/src/app/SerialTools.h
+    ${PROJECT_SOURCE_DIR}/src/app/BootRecovery.h
     ${PROJECT_SOURCE_DIR}/src/app/EditorText.cpp
     ${PROJECT_SOURCE_DIR}/src/app/SessionStore.cpp
     ${PROJECT_SOURCE_DIR}/src/app/SessionStore.h

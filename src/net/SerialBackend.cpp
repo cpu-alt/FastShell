@@ -81,3 +81,21 @@ void SerialBackend::sendBreak() {
         if (m_port->isOpen()) m_port->setBreakEnabled(false);
     });
 }
+
+bool SerialBackend::applyOptions(const SerialOptions &options) {
+    const QString port = m_options.port;
+    m_options = options;
+    m_options.port = port;  // the port itself never changes
+    if (!m_port->isOpen()) return true;  // used at the next start()
+    const bool ok = m_port->setBaudRate(m_options.baudRate) && m_port->setDataBits(m_options.dataBits) &&
+                    m_port->setParity(m_options.parity) && m_port->setStopBits(m_options.stopBits) &&
+                    m_port->setFlowControl(m_options.flowControl);
+    m_port->clear(QSerialPort::Input);  // bytes received at the old speed are noise
+    return ok;
+}
+
+bool SerialBackend::setBaudRate(qint32 baudRate) {
+    SerialOptions o = m_options;
+    o.baudRate = baudRate;
+    return applyOptions(o);
+}

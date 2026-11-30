@@ -148,9 +148,23 @@ aux couleurs du thème (coins arrondis sous Windows 11).
 - Sessions **Telnet** avec une vraie négociation des options (NAWS, TTYPE, ECHO, SGA, BINARY).
 - Sessions **série** (port COM, adaptateur USB-série) pour les consoles de switchs et routeurs :
   vitesse, bits de données, parité, bits de stop, contrôle de flux, option CR LF. Les ports
-  présents sont listés dans la boîte de session (bouton « Refresh »). Clic droit sur l'onglet →
-  « Send BREAK » (récupération de mot de passe, ROMMON). Un adaptateur débranché est signalé et
-  Entrée relance la connexion.
+  présents sont listés dans la boîte de session (bouton « Refresh »). **Ctrl+Pause** (ou Pause)
+  envoie un BREAK, comme PuTTY. Un adaptateur débranché est signalé et Entrée relance la connexion.
+- **Vitesse série à chaud** (clic droit sur l'onglet → *Serial speed*) : 9600, 19200, 38400, 57600
+  ou 115200 sans fermer l'onglet, et *Detect the speed* : FastShell essaie les vitesses courantes
+  (Entrée à chaque fois, deux fois pour les consoles à détection automatique comme le Catalyst
+  1200) et garde celle qui répond en clair. Ouvrir une session enregistrée sur un port COM **déjà
+  ouvert** (ex. « COM4 - FS (115200) » alors que « COM4 - base (9600) » est ouvert) ne donne plus
+  « port occupé » : l'onglet existant prend les réglages de la session.
+- **Recovery** (clic droit sur l'onglet → *Recovery*) : *Send BREAK*, *Interrupt the boot* (un
+  BREAK toutes les 0,5 s pendant 3 min au plus, arrêt dès que `rommon >`, `switch:`, `loader>` ou
+  le *Startup Menu* s'affiche : cliquer, puis éteindre et rallumer l'équipement) et
+  *Password recovery / factory reset…* : procédures pas à pas (routeurs Cisco ISR, Catalyst
+  2960/3560/3750, Catalyst 9000, Catalyst 1200/1300 et CBS, effacement depuis l'IOS). Chaque étape
+  montre ses commandes ; « Send this step » les tape une par une (confirmation pour les étapes qui
+  effacent ou redémarrent). Les commandes avec `<…>` (mots de passe) ne sont jamais tapées : la
+  fenêtre vous laisse la main, puis « Continue this step ». Pour un Catalyst à bouton Mode,
+  FastShell attend simplement le prompt `switch:`.
 - Émulation xterm : 256 couleurs et true color, gras, italique, souligné, barré, écran
   alternatif (vim, htop, less), zones de défilement, caractères de dessin DEC (tmux, mc),
   caractères larges (CJK, emoji), souris (modes 1000/1002/1003/1006), collage sécurisé
@@ -185,8 +199,12 @@ Outils donnés à Claude :
 | `run_commands` | plusieurs commandes en **un appel et une confirmation**, arrêt à la première erreur |
 | `send_line` | une seule commande |
 | `help` | tape `commande ?`, renvoie l'aide de l'équipement puis efface la ligne (Ctrl+U) |
-| `send_keys` | touches sans Entrée (Ctrl+C, Tab, flèches…) |
-| `wait_for_user` | invite de mot de passe : FastShell montre la console, fait clignoter la barre des tâches, et Claude attend que vous ayez tapé |
+| `send_keys` | touches sans Entrée (Ctrl+C, Tab, flèches…) ; `break` seul = un BREAK série (confirmé) |
+| `wait_for_user` | invite de mot de passe, ou action à faire par vous (brancher un câble, taper une commande) : FastShell montre la console, fait clignoter la barre des tâches, et Claude attend vraiment votre réponse (option `until` : texte à attendre) |
+| `wait_for` | attend qu'un texte (regex) s'affiche, sans rien taper : fin de démarrage, reload… |
+| `serial` | vitesse de la console : `status`, `set` (à chaud) ou `detect` ; `list_sessions` et `read_output` signalent **GARBLED** quand la sortie est illisible |
+| `boot_interrupt` | interrompt le démarrage : BREAK (ou Échap, Entrée…) toutes les 0,5 s jusqu'au prompt du bootloader ; **toujours confirmé**, même en *Allow commands* (un équipement en marche s'arrête) |
+| `recovery_procedure` | les procédures de récupération / remise à zéro, avec les commandes exactes |
 | `list_saved_sessions`, `open_session` | ouvrir une session enregistrée (FastShell se connecte avec les identifiants enregistrés ; Claude ne les voit pas) |
 | `open_sessions` | ouvrir plusieurs sessions d'un coup (une seule confirmation), côte à côte dans un onglet |
 | `run_on_sessions` | les mêmes commandes sur plusieurs terminaux **en parallèle**, résultats groupés par terminal (comparer, appliquer partout) ; une seule confirmation pour les panneaux *Ask* |
@@ -197,7 +215,8 @@ Claude suit une méthode : lire ses notes et l'état des équipements, comparer,
 (ordre, retour arrière, jamais couper le lien par lequel il est connecté), appliquer, vérifier
 partout, puis noter ce qu'il a appris.
 
-Pour économiser les tokens, les sorties sont compactées : sans la commande répétée, sans les
+Pour économiser les tokens, les sorties sont compactées : sans les messages de log de la console
+(`%LINK-3-UPDOWN`… ; `logs=true` pour les garder), sans la commande répétée, sans les
 lignes `!`, sans lignes vides en série, avec le prompt une seule fois par lot, filtrables par une
 expression régulière (`filter`, comme `| include`) et coupées au milieu au-delà d'environ
 16 000 caractères. Une commande se termine dès que le prompt revient, et les `--More--` sont
@@ -330,6 +349,7 @@ couper). Relancer la commande d'installation fait aussi la mise à jour.
 | Copier | sélectionner à la souris (copie tout de suite, double-clic = un mot), ou Ctrl+C quand du texte est sélectionné, Ctrl+Shift+C, Ctrl+Inser |
 | Coller | Ctrl+V, clic droit, Ctrl+Shift+V ou Shift+Inser |
 | Interrompre la commande | Ctrl+C sans sélection |
+| BREAK série (ROMMON) | Ctrl+Pause ou Pause |
 | Remonter dans l'historique | Shift+PgUp / Shift+PgDn / molette |
 | Zoom | Ctrl+= / Ctrl+- |
 | Plein écran | Alt+Entrée |

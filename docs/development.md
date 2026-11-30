@@ -57,16 +57,16 @@ inclus) et son fichier `.sha256`. Pour l'essayer sans toucher à son installatio
 Tout est automatique avec GitHub Actions (`.github/workflows/build.yml`) : chaque push est
 compilé et testé, et un tag `vX.Y.Z` publie la release avec le paquet et son empreinte.
 
-1. Mettre le nouveau numéro dans `CMakeLists.txt` (`VERSION 1.1.0`).
+1. Mettre le nouveau numéro dans `CMakeLists.txt` (`VERSION 1.2.0`).
 2. Commiter et pousser sur `main`, attendre que le build soit vert.
 3. Créer et pousser le tag (il doit être identique à la version, sinon le build refuse) :
 
    ```bash
-   git tag v1.1.0
+   git tag v1.2.0
    ```
 
    ```bash
-   git push origin v1.1.0
+   git push origin v1.2.0
    ```
 
 4. La release apparaît dans l'onglet *Releases* du dépôt. La commande d'installation et le

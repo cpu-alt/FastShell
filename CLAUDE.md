@@ -32,7 +32,7 @@ cmake --build build                                        # doit finir sans war
 - Le benchmark de l'analyseur doit rester vers ~100 Mio/s (le test exige seulement > 20).
 - Paquets MSYS2 : gcc, cmake, ninja, qt6-base, qt6-serialport, qt6-activeqt (RDP dans les
   onglets, `FASTSHELL_HAVE_AXRDP`, lié en statique), libssh (0.12), openssl, gtest.
-- Version : `VERSION` dans `CMakeLists.txt` (1.1.0), injectée dans l'exe (`assets/fastshell.rc.in`).
+- Version : `VERSION` dans `CMakeLists.txt` (1.2.0), injectée dans l'exe (`assets/fastshell.rc.in`).
 
 ## Livrer dans `dist/`
 
@@ -77,6 +77,10 @@ src/app/       MainWindow, TabPage, TerminalView, SessionStore (JSON + DPAPI, im
                app Claude), CloudTunnel (cloudflared), McpStdioBridge (`--mcp-stdio`, testé),
                Vault (coffre, testé) + VaultPanel + MainWindowVault (clic = login),
                FileServerDialog + MainWindowFiles (Session → File server, outil MCP file_server)
+               BootRecovery (procédures de recovery + BootInterrupter, testé), RecoveryDialog +
+               MainWindowRecovery (clic droit → Recovery, Ctrl+Pause = BREAK, outils MCP boot_interrupt
+               et recovery_procedure), SerialTools (lisibilité d'une sortie, BaudDetector : vitesse série
+               détectée, testé ; menu Serial speed, outil MCP serial, onglet COM réutilisé)
 tests/         GoogleTest (dont test_security, test_app_security, test_update, test_ssh_login)
 tools/         package.sh (paquet de release), make_icon.cpp (assets/fastshell.ico + docs/logo.png)
 docs/          guide.md, development.md, security-audit.md, screenshot.png

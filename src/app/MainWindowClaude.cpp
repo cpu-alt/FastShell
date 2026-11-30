@@ -35,6 +35,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "net/SerialBackend.h"
+
 #include "app/CloudTunnel.h"
 #include "app/McpServer.h"
 #include "app/Style.h"
@@ -308,6 +310,9 @@ QList<mcp::SessionInfo> MainWindow::sessions() const {
         s.running = v->isRunning();
         s.access = claudeAccess(v);
         if (const vault::Entry *e = vaultEntryFor(v, true)) s.vault = e->name;
+        if (auto *serial = qobject_cast<SerialBackend *>(v->backend())) {
+            s.detail = serial->options().port + QLatin1Char(' ') + serial->options().summary();
+        }
         list << s;
     }
     return list;

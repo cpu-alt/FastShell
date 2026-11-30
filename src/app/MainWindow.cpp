@@ -817,7 +817,31 @@ void MainWindow::openSession(const SessionInfo &session, const QString &password
         openRemoteDesktop(session, password);
         return;
     }
+    if (session.type == SessionInfo::Type::Serial && reuseSerialTab(session)) return;
     addPage(new TabPage(createView(session, password)), session);
+}
+
+bool MainWindow::reuseSerialTab(const SessionInfo &session) {
+    for (TerminalView *v : allViews()) {
+        auto *serial = qobject_cast<SerialBackend *>(v->backend());
+        if (!serial || !v->isRunning() || serial->options().port.compare(session.serialPort, Qt::CaseInsensitive) != 0) {
+            continue;
+        }
+        const SerialOptions options = serialOptionsFor(session);
+        serial->applyOptions(options);
+        v->setBackspaceSendsCtrlH(session.backspaceCtrlH);
+        m_sessions.insert(v, session);
+        if (TabPage *page = pageOf(v)) {
+            m_tabs->setCurrentWidget(page);
+            refreshTabTitle(page);
+        }
+        v->setFocus();
+        m_statusMessage->setText(tr("%1 was already open: this tab now uses \"%2\" (%3).")
+                                     .arg(options.port, session.name, options.summary()));
+        updateStatus();
+        return true;
+    }
+    return false;
 }
 
 void MainWindow::addCloseButton(QWidget *page) {
@@ -946,8 +970,8 @@ void MainWindow::showTabMenu(const QPoint &pos) {
     TerminalView *view = page->activeView();
     const SessionInfo s = m_sessions.value(view);
     QMenu menu(this);
-    if (auto *serial = qobject_cast<SerialBackend *>(view->backend())) {
-        menu.addAction(tr("Send BREAK"), serial, &SerialBackend::sendBreak);
+    addRecoveryMenu(&menu, view);
+    if (qobject_cast<SerialBackend *>(view->backend())) {
         QAction *backspace = menu.addAction(tr("Backspace sends ^H"));
         backspace->setCheckable(true);
         backspace->setChecked(view->backspaceSendsCtrlH());
