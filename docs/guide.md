@@ -244,7 +244,7 @@ Sécurité :
 ### Avec l'app Claude sur le PC
 
 **Claude → Connect the Claude app on this PC…** ajoute FastShell aux outils de l'app Claude
-(fichier `%APPDATA%\Claude\claude_desktop_config.json`, une copie `.bak` est gardée). L'app lance
+(fichier `%APPDATA%\Claude\claude_desktop_config.json`, ou celui de la version Microsoft Store dans `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude` ; une copie `.bak` est gardée). L'app lance
 `FastShell.exe --mcp-stdio`, un petit relais vers le FastShell ouvert : aucune clé n'est écrite
 dans le fichier de Claude. Quitter complètement l'app Claude (icône près de l'horloge → Quit) et
 la relancer. FastShell doit rester ouvert, avec Claude activé.

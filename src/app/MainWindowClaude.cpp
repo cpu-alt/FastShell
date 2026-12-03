@@ -695,17 +695,74 @@ void MainWindow::showCloudConnection() {
 
 // --- Claude app on this PC --------------------------------------------------------
 
-void MainWindow::connectClaudeDesktop() {
+namespace {
+
+// Folders where the Claude desktop app keeps claude_desktop_config.json. The
+// classic installer uses %APPDATA%\Claude; the Microsoft Store / MSIX build
+// sees a redirected copy under %LOCALAPPDATA%\Packages\Claude_*\LocalCache.
+QStringList claudeDesktopConfigDirs() {
+    QStringList dirs;
 #ifdef _WIN32
-    const QString configDir = qEnvironmentVariable("APPDATA") + QStringLiteral("/Claude");
+    const QString classic = qEnvironmentVariable("APPDATA") + QStringLiteral("/Claude");
+    if (QFileInfo::exists(classic)) dirs << classic;
+    const QDir packages(qEnvironmentVariable("LOCALAPPDATA") + QStringLiteral("/Packages"));
+    for (const QString &package : packages.entryList({QStringLiteral("Claude_*")}, QDir::Dirs | QDir::NoDotAndDotDot)) {
+        const QString dir = packages.filePath(package) + QStringLiteral("/LocalCache/Roaming/Claude");
+        if (QFileInfo::exists(dir)) dirs << dir;
+    }
 #else
-    const QString configDir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/Claude");
+    const QString dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/Claude");
+    if (QFileInfo::exists(dir)) dirs << dir;
 #endif
-    const QString configPath = configDir + QStringLiteral("/claude_desktop_config.json");
-    if (!QFileInfo::exists(configDir)) {
+    return dirs;
+}
+
+// Adds or replaces mcpServers.fastshell in one config file (a .bak copy is
+// kept). Empty on success, else the error.
+QString writeClaudeDesktopConfig(const QString &configPath, const QJsonObject &server) {
+    QJsonObject root;
+    QFile file(configPath);
+    if (file.exists()) {
+        if (!file.open(QIODevice::ReadOnly)) return file.errorString();
+        QJsonParseError error{};
+        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &error);
+        file.close();
+        if (error.error != QJsonParseError::NoError || !doc.isObject()) {
+            return QObject::tr("%1 is not valid JSON: fix it or remove it first.").arg(QDir::toNativeSeparators(configPath));
+        }
+        root = doc.object();
+    }
+    QJsonObject servers = root.value(QStringLiteral("mcpServers")).toObject();
+    if (servers.value(QStringLiteral("fastshell")).toObject() == server) return {};
+    if (file.exists()) {
+        QFile::remove(configPath + QStringLiteral(".bak"));
+        QFile::copy(configPath, configPath + QStringLiteral(".bak"));
+    }
+    servers.insert(QStringLiteral("fastshell"), server);
+    root.insert(QStringLiteral("mcpServers"), servers);
+    QSaveFile out(configPath);
+    if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(root).toJson(QJsonDocument::Indented)) < 0
+        || !out.commit()) {
+        return out.errorString();
+    }
+    return {};
+}
+
+bool hasFastShell(const QString &configPath, const QJsonObject &server) {
+    QFile file(configPath);
+    if (!file.open(QIODevice::ReadOnly)) return false;
+    const QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+    return root.value(QStringLiteral("mcpServers")).toObject().value(QStringLiteral("fastshell")).toObject() == server;
+}
+
+}  // namespace
+
+void MainWindow::connectClaudeDesktop() {
+    const QStringList dirs = claudeDesktopConfigDirs();
+    if (dirs.isEmpty()) {
         QMessageBox::information(this, tr("Claude app"),
-                                 tr("The Claude app does not seem to be installed for this Windows user (no %1).")
-                                     .arg(QDir::toNativeSeparators(configDir)));
+                                 tr("The Claude app was not found for this Windows user. Install it (claude.ai/download), "
+                                    "start it once, then try again."));
         return;
     }
 
@@ -719,43 +776,27 @@ void MainWindow::connectClaudeDesktop() {
     const QJsonObject server{{QStringLiteral("command"), QDir::toNativeSeparators(QApplication::applicationFilePath())},
                              {QStringLiteral("args"), jsonArgs}};
 
-    QJsonObject root;
-    QFile file(configPath);
-    if (file.exists()) {
-        if (!file.open(QIODevice::ReadOnly)) {
-            QMessageBox::warning(this, tr("Claude app"), file.errorString());
-            return;
-        }
-        QJsonParseError error{};
-        const QJsonDocument doc = QJsonDocument::fromJson(file.readAll(), &error);
-        file.close();
-        if (error.error != QJsonParseError::NoError || !doc.isObject()) {
-            QMessageBox::warning(this, tr("Claude app"),
-                                 tr("%1 is not valid JSON: fix it or remove it first.").arg(QDir::toNativeSeparators(configPath)));
-            return;
-        }
-        root = doc.object();
+    QStringList paths;
+    bool already = true;
+    for (const QString &dir : dirs) {
+        paths << dir + QStringLiteral("/claude_desktop_config.json");
+        already = already && hasFastShell(paths.last(), server);
     }
-    QJsonObject servers = root.value(QStringLiteral("mcpServers")).toObject();
-    const bool already = servers.value(QStringLiteral("fastshell")).toObject() == server;
     if (!already) {
+        QStringList shown;
+        for (const QString &path : paths) shown << QDir::toNativeSeparators(path);
         if (QMessageBox::question(this, tr("Claude app"),
-                                  tr("Add FastShell to the Claude app's tools?\n\n%1 will be updated (a copy of the "
+                                  tr("Add FastShell to the Claude app's tools?\n\n%1\n\nwill be updated (a copy of the "
                                      "current file is kept as claude_desktop_config.json.bak).")
-                                      .arg(QDir::toNativeSeparators(configPath))) != QMessageBox::Yes) {
+                                      .arg(shown.join(QLatin1Char('\n')))) != QMessageBox::Yes) {
             return;
         }
-        if (file.exists()) {
-            QFile::remove(configPath + QStringLiteral(".bak"));
-            QFile::copy(configPath, configPath + QStringLiteral(".bak"));
-        }
-        servers.insert(QStringLiteral("fastshell"), server);
-        root.insert(QStringLiteral("mcpServers"), servers);
-        QSaveFile out(configPath);
-        if (!out.open(QIODevice::WriteOnly) || out.write(QJsonDocument(root).toJson(QJsonDocument::Indented)) < 0
-            || !out.commit()) {
-            QMessageBox::warning(this, tr("Claude app"), out.errorString());
-            return;
+        for (const QString &path : paths) {
+            const QString error = writeClaudeDesktopConfig(path, server);
+            if (!error.isEmpty()) {
+                QMessageBox::warning(this, tr("Claude app"), error);
+                return;
+            }
         }
     }
     if (!m_claudeAction->isChecked()) m_claudeAction->setChecked(true);

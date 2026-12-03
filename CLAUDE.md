@@ -32,7 +32,7 @@ cmake --build build                                        # doit finir sans war
 - Le benchmark de l'analyseur doit rester vers ~100 Mio/s (le test exige seulement > 20).
 - Paquets MSYS2 : gcc, cmake, ninja, qt6-base, qt6-serialport, qt6-activeqt (RDP dans les
   onglets, `FASTSHELL_HAVE_AXRDP`, lié en statique), libssh (0.12), openssl, gtest.
-- Version : `VERSION` dans `CMakeLists.txt` (1.2.0), injectée dans l'exe (`assets/fastshell.rc.in`).
+- Version : `VERSION` dans `CMakeLists.txt` (1.2.1), injectée dans l'exe (`assets/fastshell.rc.in`).
 
 ## Livrer dans `dist/`
 
@@ -119,7 +119,7 @@ Données utilisateur : `%APPDATA%\EMF NET\FastShell\sessions.json` (+ QSettings 
   `cloudflared tunnel --url http://127.0.0.1:PORT --http-host-header 127.0.0.1:PORT` (quick
   tunnel, sans compte) ; seul `/mcp/<claude/remoteSecret>` répond sans clé Bearer (connecteur
   personnalisé claude.ai). **App Claude locale** : `FastShell.exe --mcp-stdio` (relais stdio →
-  HTTP local), ajouté à `%APPDATA%\Claude\claude_desktop_config.json` par le menu Claude.
+  HTTP local), ajouté à `%APPDATA%\Claude\claude_desktop_config.json` (et/ou `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude\` pour l'app du Store, MSIX) par le menu Claude.
   Tester le tunnel avec un faux `cloudflared` dans le PATH qui affiche une adresse.
 - **Coffre (Vault)** : `vault.json` (DPAPI), panneau à droite ; un clic tape l'utilisateur à
   `login as:` / `Username:` puis le mot de passe à `Password:` (`vault::promptKind`). Comptes liés
