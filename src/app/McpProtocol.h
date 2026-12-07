@@ -17,8 +17,11 @@
 // - text after "password", "secret", "community", "key"... is masked in what
 //   Claude reads, and a command that would type such a value is refused;
 // - nothing is sent while the device shows a password prompt (only Ctrl+C,
-//   Ctrl+D, Ctrl+Z or Esc, to leave it): the user types passwords, and
-//   wait_for_user lets Claude wait for that without polling;
+//   Ctrl+D, Ctrl+Z or Esc, to leave it): the user types passwords, or
+//   FastShell types a vault account (vault_login, connect, enable in a
+//   batch), and wait_for_user lets Claude wait for the user without polling;
+// - every answer that does not end on a command prompt ends with the
+//   terminal's state and the next step to take ([state: password] ...).
 // - nothing is logged.
 #pragma once
 
@@ -51,13 +54,41 @@ struct SessionInfo {
     Access access = Access::Ask;
     QString vault;  // vault account Claude may log in with here (name), or empty
     QString detail; // serial line settings ("COM4 9600 8N1"), or empty
+    QString saved;  // saved session name (empty for a quick connection)
+    QString target; // host or COM port, for matching a name
+    // A vault account linked here that Claude may not use yet (name), and
+    // whether the vault has accounts at all: the next step offered to Claude
+    // at a login prompt depends on them.
+    QString vaultLinked;
+    bool vaultAny = false;
 };
+
+// What a terminal is waiting for, read from its last lines.
+enum class State {
+    Ready,         // a command prompt: commands can be sent
+    Busy,          // output without a prompt (a command runs, a boot...)
+    Login,         // "login as:", "Username:"
+    Password,      // a password / passphrase prompt
+    Confirm,       // "[confirm]", "(y/n)", "[yes/no]"...
+    Pager,         // --More--
+    Disconnected,  // the connection is closed
+};
+QString stateName(State state);
+struct Status {
+    State state = State::Busy;
+    QString prompt;        // the cursor line, secrets masked
+    QString mode;          // Ready: "config", "privileged", "user" or "shell"
+    bool refused = false;  // a login was just refused ("Access denied"...)
+};
+// tail: the last lines of the terminal, the cursor line last.
+Status terminalStatus(const QStringList &tail, bool running);
 
 struct SavedSession {
     QString name;
     QString folder;
     QString kind;
     QString target;  // host, COM port... (no user, no password)
+    QString os;      // "cisco", "fs", "ubuntu"... (may be empty)
 };
 
 // Lines [first, first + lines.size()) of a terminal; the last one holds the cursor.
@@ -70,6 +101,14 @@ struct Text {
 
 // The line ends with a password / passphrase / PIN prompt.
 bool isPasswordPrompt(const QString &line);
+// "login as:", "Username:", "User Name:", "login:", "Nom d'utilisateur :".
+bool isUserPrompt(const QString &line);
+// A command that asks for a password on the same device: "enable", "en",
+// "enable 15", "su", "su -", "sudo ...".
+bool isElevationCommand(const QString &command);
+// The output tells that a login was refused ("Access denied",
+// "Permission denied", "% Authentication failed", "Login incorrect"...).
+bool isLoginRefused(const QString &line);
 // The line looks like a device or shell prompt: "Switch#", "SW(config-if)#",
 // "user@host:~$", "PS C:\>", "[admin@fw] >".
 bool isCommandPrompt(const QString &line);
@@ -128,9 +167,15 @@ public:
     // Logs the pane in with its linked vault account (only one the user lets
     // Claude use): FastShell types the user and password, Claude never sees
     // them. done(message, error).
-    virtual void vaultLogin(int /*id*/, std::function<void(const QString &, bool)> done) {
+    // account: a vault account name, or empty for the one linked to the pane.
+    // Without an account Claude may use, FastShell asks the user to pick one.
+    virtual void vaultLogin(int /*id*/, const QString & /*account*/, std::function<void(const QString &, bool)> done) {
         done(QStringLiteral("The vault is not available."), true);
     }
+    // Restarts a disconnected pane (same tab, same id). False if refused.
+    virtual bool reconnect(int /*id*/) { return false; }
+    // The pane is connected (cheaper than sessions() while waiting).
+    virtual bool isRunning(int id) const;
     // Claude's notes: what it learnt about this network (device roles, CLI
     // quirks...), kept across sessions, readable by the user. Plain text.
     virtual QString notes() const { return {}; }
@@ -168,7 +213,8 @@ public:
     int pollMs = 50;
     int interruptIntervalMs = 500;  // boot_interrupt: one BREAK / key this often
 
-    struct Wait;  // one command waiting for its output (McpProtocol.cpp)
+    struct Wait;       // one command waiting for its output (McpProtocol.cpp)
+    struct LoginWait;  // connect: one pane waiting to be ready
 
 private:
     void callTool(const QString &name, const QJsonObject &args, const Done &done);
@@ -176,11 +222,35 @@ private:
     void sendAndWait(int session, const QByteArray &data, int waitMs, bool untilPromptGone,
                      const std::function<void(const QString &error, const QStringList &lines, bool finished)> &done);
     void poll(const std::shared_ptr<Wait> &wait);
+    // Like sendAndWait without sending: the output since mark (taken before
+    // FastShell typed something), until it settles.
+    void waitSince(int session, const Text &mark, int waitMs,
+                   const std::function<void(const QString &error, const QStringList &lines, bool finished)> &done);
     void runCommands(int session, QStringList commands, int index, int waitMs, bool stopOnError, Format format,
                      QString result, const Done &done);
     bool atPasswordPrompt(int session) const;
     void runOnSessions(const QJsonObject &args, const Done &done);
+    // Runs the commands on panes already checked ready; head goes first.
+    void runOnIds(const QList<int> &ids, const QJsonObject &args, const QString &head, const Done &done);
     void notesTool(const QJsonObject &args, const Done &done);
+    // connect: reuses, reconnects or opens sessions, then logs them in.
+    void connectTool(const QJsonObject &args, const Done &done);
+    // list_saved_sessions: ranked, grouped by folder, open ones marked.
+    QJsonObject listSaved(const QJsonObject &args) const;
+    // The work of connect, for connect and run_on_sessions: name, names,
+    // folder, search or session in args. connected(ready ids in order,
+    // report, error) where error = nothing was tried (report says why).
+    using Connected = std::function<void(const QList<int> &ready, const QString &report, bool error)>;
+    void connectMany(const QJsonObject &args, int maxTargets, const Connected &connected);
+    // Waits until a pane is ready, typing its vault account at a login
+    // prompt when allowed. done(text, ok).
+    void settleLogin(int session, bool login, int timeoutMs, const std::function<void(const QString &, bool)> &done);
+    void loginPoll(const std::shared_ptr<LoginWait> &wait);
+    // Status of a pane and the next step for Claude when it is not ready.
+    Status status(int session) const;
+    QString nextStep(const SessionInfo &info, const Status &status) const;
+    // "[state: ...]" line for an output that does not end ready (empty if ready).
+    QString stateNote(int session) const;
     // serial: status / set / detect.
     void serialTool(int session, const QJsonObject &args, const Done &done);
     // Waits until a regular expression shows in the new output.
@@ -216,5 +286,10 @@ int checkHttp(const HttpRequest &request, const QByteArray &token, quint16 port,
 QByteArray httpResponse(int status, const QByteArray &body, const QByteArray &contentType = "application/json");
 
 QByteArray newToken();  // 64 hex characters
+
+// Answer to a JSON-RPC request line while FastShell cannot be reached (stdio
+// bridge): initialize and tools/list work, so that Claude keeps the tools, and
+// each call returns the reason (why). Empty for a notification.
+QByteArray offlineReply(const QByteArray &requestLine, const QString &why);
 
 }  // namespace mcp

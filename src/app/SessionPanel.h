@@ -9,6 +9,7 @@
 
 #include "app/SessionStore.h"
 
+class QLabel;
 class QLineEdit;
 class QTreeWidget;
 class QTreeWidgetItem;
@@ -21,6 +22,8 @@ public:
 
     // Opens the editor for a new session; saves and/or connects it.
     void newSession(const QString &folder = QString(), SessionInfo::Type type = SessionInfo::Type::Ssh);
+    // Puts the cursor in the search field.
+    void focusSearch();
 
 Q_SIGNALS:
     // password is a one-off password typed in the dialog but not saved.
@@ -33,6 +36,9 @@ private:
 
     void rebuild();
     void applyFilter();
+    // The sessions the search shows, best first.
+    QList<QTreeWidgetItem *> matches() const;
+    bool eventFilter(QObject *watched, QEvent *event) override;
     void showMenu(const QPoint &pos);
     void editSession(const QString &id);
     void openItem(QTreeWidgetItem *item);
@@ -46,7 +52,9 @@ private:
     SessionStore *m_store;
     QLineEdit *m_quick;
     QLineEdit *m_filter;
+    QLabel *m_hint;
     QTreeWidget *m_tree;
+    QList<QTreeWidgetItem *> m_matches;  // best first, while searching
     QSet<QString> m_collapsed;
 
     friend class SessionTree;

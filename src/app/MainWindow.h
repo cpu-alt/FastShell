@@ -120,7 +120,11 @@ private:
     void openSavedMany(const QStringList &names, bool sideBySide,
                        std::function<void(const QList<int> &, const QString &)> done) override;
     void approveMany(const QList<int> &ids, const QString &what, std::function<void(bool)> done) override;
-    void vaultLogin(int id, std::function<void(const QString &, bool)> done) override;
+    void vaultLogin(int id, const QString &account, std::function<void(const QString &, bool)> done) override;
+    bool reconnect(int id) override;
+    bool isRunning(int id) const override;
+    // Claude asked to log in without an account it may use: the user picks one.
+    void askVaultAccount(TerminalView *view, const QString &suggested, std::function<void(const QString &, bool)> done);
     QString notes() const override;
     bool setNotes(const QString &text) override;
     void showClaudeNotes();

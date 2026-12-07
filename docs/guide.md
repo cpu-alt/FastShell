@@ -25,6 +25,13 @@ Retour à la [présentation](../README.md).
 
 ## Organiser, partager, ouvrir à plusieurs
 
+- **Rechercher une session** (Ctrl+Shift+P, ou le champ *Search* du panneau Session) : les mots,
+  dans n'importe quel ordre, sont cherchés dans le nom, le dossier, l'adresse, le système (icône :
+  `cisco`, `fs`, `ubuntu`…, et l'étiquette) et le type (`ssh`, `serial`…). Les séparateurs et les
+  zéros ne comptent pas : `a41 sw3` trouve `A41-SW-03`, et le dernier mot peut être incomplet
+  (`A41-SW-0`). Une adresse peut être un début (`10.1.4.`) ou un sous-réseau (`10.1.4.0/24`).
+  La meilleure session est sélectionnée : **Entrée** l'ouvre, **Ctrl+Entrée** ouvre toutes celles
+  trouvées côte à côte, **flèche bas** va dans la liste, **Échap** efface.
 - **Couleurs** : clic droit sur un dossier → « Folder color… » ; sur une session → « Icon color… »
   (icône et onglet). « Default … color » revient à la couleur par défaut.
 - **Étiquettes personnalisées** : clic droit sur une ou plusieurs sessions → « Tag » pour en
@@ -183,18 +190,54 @@ fenêtre active Claude et propose les trois façons de l'utiliser, un bouton cha
 l'app Claude du PC, Claude sur claude.ai.
 
 1. Menu **Claude → Let Claude use the terminals** (coché = actif, retenu au redémarrage).
-2. Claude Code : **Connect Claude… → Show the command…** → **Copy command**, puis coller la commande une seule fois
-   dans un terminal où Claude Code est installé :
-   `claude mcp add --transport http --scope user fastshell http://127.0.0.1:47821/mcp --header "Authorization: Bearer <clé>"`.
-   Relancer Claude Code : `/mcp` doit montrer `fastshell`. Variante par projet : copier
-   `docs/mcp.example.json` en `.mcp.json` et y mettre la clé.
-3. Demander à Claude, par exemple : « lis la console COM4 dans FastShell et configure le VLAN 20 ».
+2. Claude Code : **Connect Claude… → Show the command…** → **Copy command**, puis coller les deux
+   commandes une seule fois dans un terminal où Claude Code est installé :
+   `claude mcp remove --scope user fastshell` (enlève une ancienne entrée ; ignorer son erreur) puis
+   `claude mcp add --scope user fastshell -- "C:\…\FastShell.exe" --mcp-stdio`.
+   Relancer Claude Code : `/mcp` doit montrer `fastshell`. FastShell sert lui-même de relais
+   (stdio) : aucune clé dans la configuration de Claude, Claude **garde ses outils même quand
+   FastShell est fermé** (il reçoit alors la raison : « FastShell is not running », « Claude
+   access is off »), et **le premier appel démarre FastShell** s'il est fermé et que l'accès de
+   Claude est resté activé.
+   L'ancienne méthode HTTP avec clé (`claude mcp add --transport http … --header "Authorization:
+   Bearer <clé>"`) reste affichée dans la même fenêtre ; avec elle, FastShell doit être ouvert
+   avant Claude Code.
+3. Demander à Claude, par exemple : « connecte-toi à A41-SW-03 et configure le VLAN 20 sur Gi0/5 ».
+
+### Comment Claude travaille avec les terminaux
+
+- **`connect`** est l'entrée unique : Claude donne le nom d'une session enregistrée, ou des mots
+  qui la trouvent (même recherche que le panneau : `a41 sw3`), ou son IP. FastShell **réutilise**
+  l'onglet s'il est déjà ouvert, le **reconnecte** s'il est déconnecté (même onglet, même numéro),
+  ou ouvre la session ; puis il se **connecte avec le coffre** si vous avez autorisé un compte pour
+  cet équipement, et ne répond qu'une fois le prompt prêt. `names=[…]` fait la même chose pour
+  plusieurs équipements, côte à côte, avec une seule confirmation ; `folder="A41"` ou
+  `search="10.1.4.0/24"` prend toutes les sessions trouvées (8 au plus). Des mots qui
+  correspondent à plusieurs sessions ne sont jamais devinés : Claude reçoit la liste.
+- **Beaucoup d'équipements** : sans filtre, `list_saved_sessions` ne déverse pas des centaines de
+  lignes : au-delà de 50 il donne les dossiers et leur nombre de sessions, puis Claude cherche
+  (`filter`, `folder`). Les résultats sont groupés par dossier, les meilleurs d'abord, avec le
+  numéro de session de ceux déjà ouverts. `run_on_sessions` accepte aussi `names`, `folder` ou
+  `search` (20 au plus) : il connecte d'abord, puis lance les commandes partout.
+- **État de chaque terminal**, lu à l'écran : `ready` (prompt, avec le mode `user`, `privileged`,
+  `config` ou `shell`), `busy`, `login`, `password`, `question` (`[confirm]`, `(y/n)`,
+  `Destination filename [...]?`), `pager` (`--More--`), `disconnected`. `list_sessions` l'affiche ;
+  toute réponse qui ne finit pas sur un prompt se termine par `[state: …]` et **la prochaine étape
+  à faire** (`vault_login`, `wait_for_user`, `connect session=N`, répondre à la question avec votre
+  accord…), au lieu de laisser Claude deviner ou relire en boucle.
+- **Déconnexion** : une attente (`wait_for_user`, `wait_for`, une commande) s'arrête dès que la
+  connexion tombe, avec les dernières lignes (« Access denied », « Connection closed »…).
+- **`enable`, `su`, `sudo`** dans un lot de `run_commands` : si le panneau a un compte du coffre
+  autorisé pour Claude, FastShell répond lui-même à l'invite de mot de passe (le mot de passe
+  *enable* du compte s'il en a un, sinon celui du login) et le lot continue. Sinon le lot s'arrête
+  à l'invite, avec la prochaine étape.
 
 Outils donnés à Claude :
 
 | Outil | Rôle |
 |---|---|
-| `list_sessions` | consoles ouvertes, avec leur accès et le prompt actuel |
+| `connect` | rejoindre un équipement : réutilise / reconnecte / ouvre, login par le coffre, attend le prompt (voir plus haut) |
+| `list_sessions` | consoles ouvertes, avec leur accès, leur **état** et le prompt actuel |
 | `read_output` | dernières lignes ; `new_only` = seulement ce que Claude n'a pas encore lu |
 | `run_commands` | plusieurs commandes en **un appel et une confirmation**, arrêt à la première erreur |
 | `send_line` | une seule commande |
@@ -205,10 +248,11 @@ Outils donnés à Claude :
 | `serial` | vitesse de la console : `status`, `set` (à chaud) ou `detect` ; `list_sessions` et `read_output` signalent **GARBLED** quand la sortie est illisible |
 | `boot_interrupt` | interrompt le démarrage : BREAK (ou Échap, Entrée…) toutes les 0,5 s jusqu'au prompt du bootloader ; **toujours confirmé**, même en *Allow commands* (un équipement en marche s'arrête) |
 | `recovery_procedure` | les procédures de récupération / remise à zéro, avec les commandes exactes |
-| `list_saved_sessions`, `open_session` | ouvrir une session enregistrée (FastShell se connecte avec les identifiants enregistrés ; Claude ne les voit pas) |
-| `open_sessions` | ouvrir plusieurs sessions d'un coup (une seule confirmation), côte à côte dans un onglet |
-| `run_on_sessions` | les mêmes commandes sur plusieurs terminaux **en parallèle**, résultats groupés par terminal (comparer, appliquer partout) ; une seule confirmation pour les panneaux *Ask* |
-| `vault_login` | à une invite de login, FastShell tape le compte du coffre lié à la session, si vous l'autorisez (Claude ne voit rien) |
+| `list_saved_sessions` | sessions enregistrées, groupées par dossier, recherche par mots / adresse / sous-réseau / système, sessions déjà ouvertes signalées |
+| `open_session` | ouvrir une session enregistrée dans un nouvel onglet, sans attendre le login (préférer `connect`) |
+| `open_sessions` | ouvrir plusieurs sessions d'un coup (une seule confirmation), côte à côte dans un onglet (préférer `connect names=[…]`) |
+| `run_on_sessions` | les mêmes commandes sur plusieurs terminaux **en parallèle**, résultats groupés par terminal (comparer, appliquer partout) ; une seule confirmation pour les panneaux *Ask* ; aussi sur un dossier ou une recherche (`folder`, `search`, `names`) : connecte d'abord |
+| `vault_login` | à une invite de login ou de mot de passe (aussi après `enable` / `su` / `sudo`) : FastShell tape le compte autorisé pour ce panneau ; sinon il **vous demande lequel** dans une petite fenêtre (voir Coffre). Claude ne voit jamais rien |
 | `notes` | carnet de Claude, gardé d'une conversation à l'autre : rôles des équipements, topologie, particularités, changements. Lisible et modifiable dans **Claude → Claude's notes…** |
 
 Claude suit une méthode : lire ses notes et l'état des équipements, comparer, proposer un plan
@@ -247,7 +291,8 @@ Sécurité :
 (fichier `%APPDATA%\Claude\claude_desktop_config.json`, ou celui de la version Microsoft Store dans `%LOCALAPPDATA%\Packages\Claude_*\LocalCache\Roaming\Claude` ; une copie `.bak` est gardée). L'app lance
 `FastShell.exe --mcp-stdio`, un petit relais vers le FastShell ouvert : aucune clé n'est écrite
 dans le fichier de Claude. Quitter complètement l'app Claude (icône près de l'horloge → Quit) et
-la relancer. FastShell doit rester ouvert, avec Claude activé.
+la relancer. Si FastShell est fermé, l'app garde les outils et le premier appel le démarre (accès
+de Claude laissé activé).
 
 ### Avec Claude sur claude.ai (cloud)
 
@@ -289,10 +334,18 @@ Les mots de passe sont chiffrés par Windows (DPAPI), comme ceux des sessions.
   molette tourne au survol (un clic ajoute un compte). View → *Animations* les coupe.
 - **Used for** (dans *Edit…*) : cocher les dossiers de sessions (sous-dossiers compris) ou les
   sessions qui utilisent ce compte. Les comptes de la session ouverte passent en tête, en gras.
-- **Claude may log in with this account** : Claude peut alors demander à FastShell de taper ce
-  compte (`vault_login`) à l'invite de login des sessions liées ; il ne voit ni l'utilisateur ni
-  le mot de passe. Les comptes autorisés portent la mention [Claude]. Sans cette case, Claude
-  vous demande de taper le mot de passe.
+- **Enable password** (facultatif) : tapé à l'invite qui suit `enable` ou `su` quand il diffère du
+  mot de passe de login (enable secret Cisco…). Vide : le mot de passe de login sert aussi là.
+- **Claude may log in with this account** : sur les sessions cochées dans *Used for*, `connect`
+  se connecte tout seul avec ce compte et répond à `enable` / `su` / `sudo` ; Claude ne voit ni
+  l'utilisateur ni le mot de passe. Les comptes autorisés portent la mention [Claude].
+- **Sans compte autorisé**, quand Claude appelle `vault_login`, FastShell affiche la fenêtre
+  **Claude wants to log in** : vous choisissez le compte (celui lié à la session en premier),
+  et *Remember* (« Always for "<session>" » par défaut, ou pour le dossier, ou « Only this time »)
+  le lie et l'autorise pour la prochaine fois. **I'll type it myself** : Claude attend que vous
+  tapiez (`wait_for_user`).
+- FastShell vérifie l'utilisateur demandé : à `admin@hôte's password:` ou `[sudo] password for
+  admin:`, il ne tape pas le mot de passe d'un compte dont l'utilisateur est différent.
 - Un mot de passe tapé depuis le coffre est remplacé par `********` dans tout ce que Claude lit de
   ce terminal, même si l'équipement le réaffiche.
 
@@ -338,6 +391,7 @@ couper). Relancer la commande d'installation fait aussi la mise à jour.
 | --- | --- |
 | Nouvel onglet local | Ctrl+Shift+T |
 | Nouvelle session (enregistrée ou non) | Ctrl+Shift+N |
+| Rechercher une session (Entrée ouvre, Ctrl+Entrée ouvre tout côte à côte) | Ctrl+Shift+P |
 | Nouveau bureau à distance (RDP) | Ctrl+Shift+R |
 | Dupliquer l'onglet | Ctrl+Shift+D |
 | Modifier un fichier (éditeur intégré) | Ctrl+Shift+F |

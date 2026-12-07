@@ -23,6 +23,9 @@ add_executable(fastshell_session_tests
     test_editor.cpp
     test_mcp.cpp
     test_vault.cpp
+    test_search.cpp
+    ${PROJECT_SOURCE_DIR}/src/app/SessionSearch.cpp
+    ${PROJECT_SOURCE_DIR}/src/app/SessionSearch.h
     ${PROJECT_SOURCE_DIR}/src/app/Vault.cpp
     ${PROJECT_SOURCE_DIR}/src/app/Vault.h
     ${PROJECT_SOURCE_DIR}/src/app/McpProtocol.cpp

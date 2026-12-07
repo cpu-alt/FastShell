@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QProcess>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -88,10 +89,31 @@ int runStdioBridge(int argc, char *argv[]) {
             QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QDir(dir).absolutePath());
         }
     }
-    QSettings settings;
-    const int port = settings.value(QStringLiteral("claude/port"), 47821).toInt();
-    const QByteArray token = settings.value(QStringLiteral("claude/token")).toByteArray();
-    return mcp::runStdioBridge(port > 1024 && port < 65536 ? quint16(port) : quint16(47821), token);
+    const int port = QSettings().value(QStringLiteral("claude/port"), 47821).toInt();
+    mcp::BridgeOptions options;
+    options.port = port > 1024 && port < 65536 ? quint16(port) : quint16(47821);
+    options.token = [] { return QSettings().value(QStringLiteral("claude/token")).toByteArray(); };
+    options.enabled = [] { return QSettings().value(QStringLiteral("claude/enabled"), false).toBool(); };
+    options.start = [args] {
+        // The same FastShell, with the same data folder (portable mode).
+        QStringList startArgs;
+        for (qsizetype i = 1; i < args.size(); ++i) {
+            if (args.at(i) == QLatin1String("--data-dir") && i + 1 < args.size()) {
+                startArgs << args.at(i) << args.at(i + 1);
+            } else if (args.at(i).startsWith(QLatin1String("--data-dir="))) {
+                startArgs << args.at(i);
+            }
+        }
+        // Its standard handles must not be the bridge's: they carry Claude's JSON-RPC.
+        QProcess process;
+        process.setProgram(QCoreApplication::applicationFilePath());
+        process.setArguments(startArgs);
+        process.setStandardInputFile(QProcess::nullDevice());
+        process.setStandardOutputFile(QProcess::nullDevice());
+        process.setStandardErrorFile(QProcess::nullDevice());
+        return process.startDetached();
+    };
+    return mcp::runStdioBridge(options);
 }
 
 }  // namespace

@@ -29,6 +29,16 @@ $ErrorActionPreference = 'Stop'
 $log = Join-Path ([IO.Path]::GetDirectoryName($Zip)) 'update.log'
 try {
     Wait-Process -Id $ProcessId -Timeout 60 -ErrorAction SilentlyContinue
+    # Other FastShell processes of this folder (another window, the MCP bridge
+    # started by Claude) keep the DLLs open: wait for them, up to 2 minutes.
+    $exeName = [IO.Path]::GetFileNameWithoutExtension($Exe)
+    for ($i = 0; $i -lt 240; $i++) {
+        $others = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue |
+            Where-Object { $_.Path -and $_.Path.StartsWith($Target, [StringComparison]::OrdinalIgnoreCase) })
+        if ($others.Count -eq 0) { break }
+        if ($i -eq 239) { throw "Another FastShell is still running (process $($others[0].Id)). Close every FastShell window and Claude session using it, then update again." }
+        Start-Sleep -Milliseconds 500
+    }
     $stage = Join-Path ([IO.Path]::GetDirectoryName($Zip)) 'stage'
     if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
     Expand-Archive -LiteralPath $Zip -DestinationPath $stage -Force
@@ -70,9 +80,28 @@ void Updater::setAutomaticChecks(bool on) {
     QSettings().setValue(QStringLiteral("update/automatic"), on);
 }
 
+bool Updater::reportPreviousUpdate() {
+    const QString logPath = updateFolder() + QStringLiteral("/update.log");
+    QFile log(logPath);
+    if (!log.open(QIODevice::ReadOnly | QIODevice::Text)) return false;
+    const QString text = QString::fromUtf8(log.readAll()).trimmed();
+    log.close();
+    QFile::remove(logPath);
+    if (!text.startsWith(QLatin1String("Update failed"))) return false;
+    QMessageBox::warning(m_window, tr("Update"),
+                         tr("The last update could not be installed. FastShell %1 is still running.\n\n%2")
+                             .arg(QApplication::applicationVersion(), text));
+    return true;
+}
+
 void Updater::checkAutomatically() {
-    if (!automaticChecks()) return;
     QSettings settings;
+    if (reportPreviousUpdate()) {
+        // Do not offer the same update again right away: the user sees why it failed.
+        settings.setValue(QStringLiteral("update/lastCheck"), QDate::currentDate());
+        return;
+    }
+    if (!automaticChecks()) return;
     const QDate last = settings.value(QStringLiteral("update/lastCheck")).toDate();
     if (last.isValid() && last == QDate::currentDate()) return;
     settings.setValue(QStringLiteral("update/lastCheck"), QDate::currentDate());

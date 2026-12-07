@@ -280,6 +280,13 @@ void MainWindow::createMenus() {
     QMenu *session = menuBar()->addMenu(tr("&Session"));
     add(session, tr("New session..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N), [this] { m_sessionPanel->newSession(); });
     add(session, tr("New local tab"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_T), [this] { newLocalTab(); });
+    add(session, tr("Find a session..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_P), [this] {
+        if (auto *dock = findChild<QDockWidget *>(QStringLiteral("sessionDock"))) {
+            dock->show();
+            dock->raise();
+        }
+        m_sessionPanel->focusSearch();
+    });
     add(session, tr("New remote desktop..."), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_R),
         [this] { m_sessionPanel->newSession(QString(), SessionInfo::Type::Rdp); });
     QMenu *shells = shellMenu(session);

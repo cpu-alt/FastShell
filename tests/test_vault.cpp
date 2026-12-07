@@ -51,6 +51,7 @@ TEST(Vault, SavesAndLoadsWithoutClearPasswords) {
         e.name = QStringLiteral("Core switches");
         e.user = QStringLiteral("admin");
         e.setPassword(QStringLiteral("Sup3r-Secret!"));
+        e.setEnablePassword(QStringLiteral("En4ble-Secret!"));
         e.note = QStringLiteral("building A");
         store.upsert(e);
         ASSERT_EQ(store.entries().size(), 1);
@@ -58,7 +59,9 @@ TEST(Vault, SavesAndLoadsWithoutClearPasswords) {
     }
     QFile file(dir.path() + QStringLiteral("/vault.json"));
     ASSERT_TRUE(file.open(QIODevice::ReadOnly));
-    EXPECT_FALSE(file.readAll().contains("Sup3r-Secret!"));
+    const QByteArray saved = file.readAll();
+    EXPECT_FALSE(saved.contains("Sup3r-Secret!"));
+    EXPECT_FALSE(saved.contains("En4ble-Secret!"));
 
     vault::Store loaded;
     loaded.load();
@@ -69,6 +72,7 @@ TEST(Vault, SavesAndLoadsWithoutClearPasswords) {
     EXPECT_EQ(e.note, QStringLiteral("building A"));
 #ifdef _WIN32
     EXPECT_EQ(e.password(), QStringLiteral("Sup3r-Secret!"));
+    EXPECT_EQ(e.enablePassword(), QStringLiteral("En4ble-Secret!"));
 #endif
     loaded.remove(e.id);
     EXPECT_TRUE(loaded.entries().isEmpty());
@@ -114,4 +118,21 @@ TEST(Vault, LinksToFoldersAndSessions) {
     EXPECT_TRUE(loaded.entries().at(1).claude);
     EXPECT_EQ(loaded.entries().at(2).sessions, QStringList{QStringLiteral("sw-42")});
     SessionStore::setDataDirectory(QString());
+}
+
+TEST(Vault, NamesTheUserOfAPasswordPrompt) {
+    EXPECT_EQ(vault::promptUser(QStringLiteral("admin@10.0.0.1's password:")), QStringLiteral("admin"));
+    EXPECT_EQ(vault::promptUser(QStringLiteral("[sudo] password for admin-emf: ")), QStringLiteral("admin-emf"));
+    EXPECT_EQ(vault::promptUser(QStringLiteral("Password:")), QString());
+    EXPECT_EQ(vault::promptUser(QStringLiteral("Enter passphrase for key 'id':")), QString());
+}
+
+TEST(Vault, KnowsWhenEnableIsAsked) {
+    EXPECT_TRUE(vault::wantsEnable({QStringLiteral("SW>enable"), QStringLiteral("Password:")}));
+    EXPECT_TRUE(vault::wantsEnable({QStringLiteral("SW>en"), QStringLiteral("Password: ")}));
+    EXPECT_TRUE(vault::wantsEnable({QStringLiteral("user@host:~$ su -"), QStringLiteral("Password:")}));
+    EXPECT_FALSE(vault::wantsEnable({QStringLiteral("login as: admin"), QStringLiteral("admin@h's password:")}));
+    EXPECT_FALSE(vault::wantsEnable({QStringLiteral("User Name:admin"), QStringLiteral("Password:")}));
+    EXPECT_FALSE(vault::wantsEnable({QStringLiteral("user@host:~$ sudo -v"), QStringLiteral("[sudo] password for user:")}));
+    EXPECT_FALSE(vault::wantsEnable({QStringLiteral("SW>enable")}));
 }

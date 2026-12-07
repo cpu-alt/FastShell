@@ -3,13 +3,16 @@
 
 #include "app/BootRecovery.h"
 #include "app/SerialTools.h"
+#include "app/SessionSearch.h"
 
 #include <algorithm>
 #include <iterator>
+#include <numeric>
 
 #include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QMap>
 #include <QObject>
 #include <QRandomGenerator>
 #include <QRegularExpression>
@@ -100,9 +103,30 @@ QJsonArray toolList() {
                            {QStringLiteral("inputSchema"), input}};
     };
     return {
+        tool("connect",
+             QStringLiteral("The way to reach a device: give the saved session name, or words that find it (any "
+                            "order: \"a41 sw3\"), or its IP. FastShell reuses the tab if it is already open, "
+                            "reconnects it if it was disconnected, or opens the saved session; it then logs in with "
+                            "the vault account the user allowed for it, and returns when the device prompt is ready "
+                            "(or what it waits for: login, password...) with the session id. names=[...] connects "
+                            "several devices side by side with one confirmation; folder=\"...\" or search=\"...\" "
+                            "connects every saved session found (at most 8). session=<id> reconnects that pane."),
+             schema({{QStringLiteral("name"), prop("string", QStringLiteral("Saved session name, words of it, or its host."))},
+                     {QStringLiteral("names"), arrayOfStrings(QStringLiteral("Several devices (1 to 8), side by side."))},
+                     {QStringLiteral("folder"), prop("string", QStringLiteral("Every saved session of this folder (and its sub-folders), "
+                                                                              "e.g. \"A41\" or \"Switches/A41\"."))},
+                     {QStringLiteral("search"), prop("string", QStringLiteral("Every saved session found by these words, an address "
+                                                                              "prefix or a subnet (\"10.1.4.0/24\"), a system (\"cisco\")."))},
+                     {QStringLiteral("session"), prop("integer", QStringLiteral("An open pane to reconnect / log in."))},
+                     {QStringLiteral("login"), prop("boolean", QStringLiteral("Default true: log in with the vault when allowed."))},
+                     {QStringLiteral("new_tab"), prop("boolean", QStringLiteral("Default false: true opens another tab even if one is open."))},
+                     {QStringLiteral("side_by_side"), prop("boolean", QStringLiteral("names: default true, one tab split; false: one tab each."))},
+                     {QStringLiteral("timeout_seconds"), prop("number", QStringLiteral("Default 30, max 120."))}},
+                    {})),
         tool("list_sessions",
              QStringLiteral("Open FastShell terminals: id, type, title, Claude access (read_only / ask = the user "
-                            "confirms each send / full), and the current prompt line."),
+                            "confirms each send / full), state (ready, busy, login, password, question, pager, "
+                            "disconnected), the current prompt line and the vault account Claude may log in with."),
              schema({}, {})),
         tool("read_output",
              QStringLiteral("Lines of a terminal up to the cursor. new_only=true returns only what Claude has not "
@@ -129,17 +153,22 @@ QJsonArray toolList() {
              QStringLiteral("Runs the same commands on several terminals at once (in parallel) and returns the "
                             "outputs grouped per terminal: compare devices, collect the same show on a whole "
                             "stack, or apply one change everywhere. One confirmation for all the 'ask' panes. "
-                            "Same rules as run_commands."),
+                            "Same rules as run_commands. Give the open sessions, or saved ones (names, folder or "
+                            "search, at most 20): FastShell connects them first, like connect."),
              schema({{QStringLiteral("sessions"), QJsonObject{{QStringLiteral("type"), QStringLiteral("array")},
                                                               {QStringLiteral("items"), QJsonObject{{QStringLiteral("type"), QStringLiteral("integer")}}},
-                                                              {QStringLiteral("description"), QStringLiteral("Session ids (2 to 20).")}}},
+                                                              {QStringLiteral("description"), QStringLiteral("Open session ids (1 to 20).")}}},
+                     {QStringLiteral("names"), arrayOfStrings(QStringLiteral("Or saved sessions (names or words that find them)."))},
+                     {QStringLiteral("folder"), prop("string", QStringLiteral("Or every saved session of this folder."))},
+                     {QStringLiteral("search"), prop("string", QStringLiteral("Or every saved session found by these words, "
+                                                                              "an address prefix or a subnet."))},
                      {QStringLiteral("commands"), arrayOfStrings(QStringLiteral("Command lines, without Enter."))},
                      {QStringLiteral("stop_on_error"), prop("boolean", QStringLiteral("Default true (per terminal)."))},
                      {QStringLiteral("wait_seconds"), wait},
                      {QStringLiteral("logs"), prop("boolean", QStringLiteral("Keep the console log messages (%LINK-3-UPDOWN...) "
                                                                              "that the device prints in the middle; default false: hidden."))},
                      {QStringLiteral("filter"), filter}},
-                    {QStringLiteral("sessions"), QStringLiteral("commands")})),
+                    {QStringLiteral("commands")})),
         tool("send_line",
              QStringLiteral("Runs one command (+ Enter) and returns its output. Same as run_commands with one command."),
              schema({{QStringLiteral("session"), session},
@@ -165,11 +194,14 @@ QJsonArray toolList() {
                      {QStringLiteral("wait_seconds"), prop("number", QStringLiteral("Default 1."))}},
                     {QStringLiteral("session"), QStringLiteral("keys")})),
         tool("vault_login",
-             QStringLiteral("At a login or password prompt, logs the terminal in with the account the user linked to "
-                            "it in FastShell's vault (list_sessions shows vault=\"name\" when there is one Claude may "
-                            "use). FastShell types the user name and password itself; Claude never sees them. Then "
-                            "read_output new_only=true to see the result. Without a linked account, use wait_for_user."),
-             schema({{QStringLiteral("session"), session}}, {QStringLiteral("session")})),
+             QStringLiteral("At a login or password prompt (also after enable, su or sudo), asks FastShell to answer "
+                            "it from the user's own vault, set up by the user for this. FastShell types the account; "
+                            "Claude never sees or handles the password. With the account the user allowed for this "
+                            "device (vault=\"name\" in list_sessions) it is typed at once; otherwise FastShell shows "
+                            "the user a window to pick the account (and remember it). Returns the new state."),
+             schema({{QStringLiteral("session"), session},
+                     {QStringLiteral("account"), prop("string", QStringLiteral("Optional vault account name to suggest to the user."))}},
+                    {QStringLiteral("session")})),
         tool("wait_for_user",
              QStringLiteral("When the device asks for a password (or the user must type or do something: plug a "
                             "cable, press a button): shows the message in FastShell and waits until the user has "
@@ -203,18 +235,26 @@ QJsonArray toolList() {
                      {QStringLiteral("baud_rate"), prop("integer", QStringLiteral("set: 1200 to 921600."))}},
                     {QStringLiteral("session"), QStringLiteral("action")})),
         tool("list_saved_sessions",
-             QStringLiteral("Saved FastShell sessions Claude may open (name, folder, type, target)."),
-             schema({{QStringLiteral("filter"), prop("string", QStringLiteral("Optional text to search in names, "
-                                                                              "folders and targets."))}},
+             QStringLiteral("Saved FastShell sessions Claude may open, grouped by folder (name, type, target, "
+                            "system), with the session id of those already open. With many sessions and no "
+                            "filter, it lists the folders and their counts: then search."),
+             schema({{QStringLiteral("filter"), prop("string", QStringLiteral("Words in any order found in the name, folder, "
+                                                                              "host, system or type (\"a41 sw\", \"cisco\"), an "
+                                                                              "address prefix (\"10.1.4.\") or a subnet (\"10.1.4.0/24\"). "
+                                                                              "Best matches first."))},
+                     {QStringLiteral("folder"), prop("string", QStringLiteral("Only this folder and its sub-folders."))},
+                     {QStringLiteral("limit"), prop("integer", QStringLiteral("Most sessions listed (default 50, max 300)."))}},
                     {})),
         tool("open_session",
              QStringLiteral("Opens a saved session in a new FastShell tab (the user may be asked first) and returns "
-                            "its id. FastShell logs in with the saved credentials; Claude never sees them."),
+                            "its id at once, without waiting for the login. Prefer connect, which waits until the "
+                            "device is ready and logs in with the vault."),
              schema({{QStringLiteral("name"), prop("string", QStringLiteral("Exact saved session name."))}},
                     {QStringLiteral("name")})),
         tool("open_sessions",
              QStringLiteral("Opens several saved sessions at once (one confirmation): side_by_side=true puts them in "
-                            "one tab, split, so the user sees them together. Returns the new ids in order."),
+                            "one tab, split, so the user sees them together. Returns the new ids in order, without "
+                            "waiting. Prefer connect names=[...]."),
              schema({{QStringLiteral("names"), arrayOfStrings(QStringLiteral("Exact saved session names (1 to 8)."))},
                      {QStringLiteral("side_by_side"), prop("boolean", QStringLiteral("Default true."))}},
                     {QStringLiteral("names")})),
@@ -295,10 +335,14 @@ const QString &instructions() {
     static const QString text = QStringLiteral(
         "FastShell is the user's terminal (serial consoles, SSH, Telnet) for network and system administration.\n"
         "Work like a careful senior network engineer:\n"
-        "1. Context: call notes (action=read) and list_sessions first; open what you need with open_session or, "
-        "for several devices, open_sessions (side by side).\n"
-        "2. Inspect before acting: read_output, then show commands. To look at several devices, use "
-        "run_on_sessions once instead of one call per device, and compare the results (versions, VLANs, "
+        "1. Context: call notes (action=read) first. Reach devices with connect name=\"<saved session>\" (words of "
+        "the name in any order, like \"a41 sw3\", or the IP are enough; names=[...], folder=\"...\" or "
+        "search=\"10.1.4.0/24\" for several, side by side): it reuses an open tab, reconnects a closed one or opens "
+        "the saved session, logs in with the vault when the user allowed it, and returns the session id once the "
+        "prompt is ready. list_sessions shows the open terminals and their state; list_saved_sessions filter=\"...\" "
+        "finds devices among many (without a filter it may only list the folders).\n"
+        "2. Inspect before acting: show commands with run_commands (several per call). To look at several devices, "
+        "use run_on_sessions once instead of one call per device, and compare the results (versions, VLANs, "
         "neighbours, errors). When the CLI syntax is unknown (FS KT-NOS, FSOS, Cisco...), use help with a partial "
         "command instead of guessing. Use filter to keep long outputs short.\n"
         "3. Plan: before changing anything, tell the user the plan in a few lines (which devices, which commands, "
@@ -306,11 +350,16 @@ const QString &instructions() {
         "you are connected through (uplink, management VLAN/interface). Ask before disruptive changes (reload, "
         "erase, shutdown of uplinks).\n"
         "4. Apply with run_commands or run_on_sessions (it stops at the first error), then verify by reading the "
-        "configuration and the state back on every device touched. Save only when the user wants.\n"
+        "configuration and the state back on every device touched. Save only when the user wants. enable, su or "
+        "sudo inside a batch: FastShell answers their password prompt itself when the pane has a vault account "
+        "Claude may use.\n"
         "5. Remember: add short useful facts with notes (action=add): device roles, topology, quirks, changes.\n"
+        "A result ends with [state: ...] when the terminal is not at a command prompt (login, password, question, "
+        "pager, disconnected), followed by the next step to take: follow it instead of polling. "
         "Passwords are never shown and never typed by Claude: write the exact commands with <placeholders> for "
-        "the user. When a device asks to log in, call vault_login if list_sessions shows vault=\"...\" for it "
-        "(FastShell types the saved account), otherwise wait_for_user. To send a file (firmware) from the "
+        "the user. At a login or password prompt, call vault_login (FastShell types the account from the user's "
+        "vault, or asks the user which one), or wait_for_user when the user types it. A disconnected pane: connect "
+        "session=<id>. To send a file (firmware) from the "
         "PC to a device, use file_server. Serial consoles: when the output is GARBLED, call serial action=detect "
         "(9600 for Cisco IOS, 115200 for Catalyst 1200/1300); to wait for a boot or a reload, use wait_for "
         "instead of polling. Lost password or factory reset: read recovery_procedure, then "
@@ -318,8 +367,47 @@ const QString &instructions() {
     return text;
 }
 
+QJsonObject initializeResult(const QJsonObject &params) {
+    const QString asked = params.value(QStringLiteral("protocolVersion")).toString();
+    static const QStringList known{QStringLiteral("2025-11-25"), QStringLiteral("2025-06-18"), QStringLiteral("2025-03-26"),
+                                   QStringLiteral("2024-11-05")};
+    return {{QStringLiteral("protocolVersion"), known.contains(asked) ? asked : known.at(1)},
+            {QStringLiteral("capabilities"), QJsonObject{{QStringLiteral("tools"), QJsonObject{}}}},
+            {QStringLiteral("serverInfo"),
+             QJsonObject{{QStringLiteral("name"), QStringLiteral("fastshell")},
+                         {QStringLiteral("version"), QStringLiteral(FASTSHELL_MCP_VERSION_TEXT)}}},
+            {QStringLiteral("instructions"), instructions()}};
+}
+
 QString kindTarget(const SavedSession &s) {
     return s.target.isEmpty() ? s.kind : s.kind + QLatin1Char(' ') + s.target;
+}
+
+QList<search::Item> savedItems(const QList<SavedSession> &saved) {
+    QList<search::Item> items;
+    items.reserve(saved.size());
+    for (const SavedSession &s : saved) items.append({s.name, s.folder, s.target, s.os, s.kind});
+    return items;
+}
+
+// The folder asked names this folder or one of its parents: whole folder
+// names, one after the other ("A41", "Switches/A41", "EMFNet/Switches").
+bool folderMatches(const QString &folder, const QString &wanted) {
+    const QStringList have = folder.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    const QStringList want = wanted.split(QLatin1Char('/'), Qt::SkipEmptyParts);
+    if (want.isEmpty()) return true;
+    for (qsizetype start = 0; start + want.size() <= have.size(); ++start) {
+        bool ok = true;
+        for (qsizetype k = 0; k < want.size() && ok; ++k) {
+            ok = have.at(start + k).trimmed().compare(want.at(k).trimmed(), Qt::CaseInsensitive) == 0;
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+QString folderLabel(const QString &folder) {
+    return folder.isEmpty() ? QStringLiteral("(no folder)") : folder;
 }
 
 }  // namespace
@@ -336,6 +424,90 @@ QString accessName(Access access) {
 
 bool isPasswordPrompt(const QString &line) {
     return passwordPattern().match(line).hasMatch();
+}
+
+bool isUserPrompt(const QString &line) {
+    const QString l = line.trimmed();
+    if (l.isEmpty() || l.size() > 80) return false;
+    // Anchored at the end, so "Last login: Tue Nov 24..." does not match.
+    static const QRegularExpression re(QStringLiteral(R"((login as|user ?name|login|user|utilisateur|identifiant)\s*:$)"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    return re.match(l).hasMatch() && !isPasswordPrompt(l);
+}
+
+bool isElevationCommand(const QString &command) {
+    static const QRegularExpression re(QStringLiteral(R"(^((en|ena|enab|enabl|enable)(\s+\d{1,2})?|su(\s+-)?(\s+[\w.-]+)?|sudo(\s.*)?)$)"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    return re.match(command.trimmed()).hasMatch();
+}
+
+bool isLoginRefused(const QString &line) {
+    static const QRegularExpression re(
+        QStringLiteral(R"(access denied|permission denied|authentication fail|login incorrect|login invalid|)"
+                       R"(%\s*bad (password|secret)|(incorrect|wrong|invalid) password|sorry, try again|)"
+                       R"(too many authentication failures|password incorrect)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return re.match(line).hasMatch();
+}
+
+QString stateName(State state) {
+    switch (state) {
+    case State::Ready: return QStringLiteral("ready");
+    case State::Busy: return QStringLiteral("busy");
+    case State::Login: return QStringLiteral("login");
+    case State::Password: return QStringLiteral("password");
+    case State::Confirm: return QStringLiteral("question");
+    case State::Pager: return QStringLiteral("pager");
+    case State::Disconnected: return QStringLiteral("disconnected");
+    }
+    return {};
+}
+
+Status terminalStatus(const QStringList &tail, bool running) {
+    Status s;
+    const QString cursor = tail.isEmpty() ? QString() : tail.last();
+    const QString t = cursor.trimmed();
+    s.prompt = maskSecrets(t).left(120);
+    for (qsizetype i = std::max<qsizetype>(0, tail.size() - 4); i < tail.size(); ++i) {
+        s.refused = s.refused || isLoginRefused(tail.at(i));
+    }
+    // "Proceed with reload? [confirm]", "Destination filename [startup-config]?",
+    // "Continue? (y/n)", "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+    static const QRegularExpression question(
+        QStringLiteral(R"((\[confirm\]|\[[^\]]{0,60}\]\s*\?|\((y|yes)\s*/\s*(n|no)[^)]*\)|\[(y|yes)\s*/\s*(n|no)\]|)"
+                       R"(\?\s*\[[yn]\])\s*[:?]?$)"),
+        QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression pager(QStringLiteral(R"(^<?-{2,}\s*\(?More\b[^-]*-{2,}>?$)"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    if (!running) {
+        s.state = State::Disconnected;
+    } else if (isPasswordPrompt(t)) {
+        s.state = State::Password;
+    } else if (isUserPrompt(t)) {
+        s.state = State::Login;
+    } else if (pager.match(t).hasMatch()) {
+        s.state = State::Pager;
+    } else if (question.match(t).hasMatch()) {
+        s.state = State::Confirm;
+    } else if (isCommandPrompt(t)) {
+        s.state = State::Ready;
+        if (t.contains(QLatin1String("(config"), Qt::CaseInsensitive)) s.mode = QStringLiteral("config");
+        else if (t.startsWith(QLatin1String("PS ")) || t.endsWith(QLatin1Char('$'))) s.mode = QStringLiteral("shell");
+        else if (t.endsWith(QLatin1Char('#'))) s.mode = QStringLiteral("privileged");
+        else if (t.endsWith(QLatin1Char('>'))) s.mode = QStringLiteral("user");
+        else s.mode = QStringLiteral("shell");
+    } else {
+        s.state = State::Busy;
+    }
+    if (s.state == State::Ready || s.state == State::Busy) s.refused = false;  // an old refusal
+    return s;
+}
+
+bool Host::isRunning(int id) const {
+    for (const SessionInfo &s : sessions()) {
+        if (s.id == id) return s.running;
+    }
+    return false;
 }
 
 bool isCommandPrompt(const QString &line) {
@@ -483,15 +655,7 @@ void Protocol::handle(const QJsonObject &message, const Reply &reply) {
     const QJsonValue id = message.value(QStringLiteral("id"));
     const QJsonObject params = message.value(QStringLiteral("params")).toObject();
     if (method == QLatin1String("initialize")) {
-        const QString asked = params.value(QStringLiteral("protocolVersion")).toString();
-        static const QStringList known{QStringLiteral("2025-11-25"), QStringLiteral("2025-06-18"), QStringLiteral("2025-03-26"),
-                                       QStringLiteral("2024-11-05")};
-        reply(response(id, {{QStringLiteral("protocolVersion"), known.contains(asked) ? asked : known.at(1)},
-                            {QStringLiteral("capabilities"), QJsonObject{{QStringLiteral("tools"), QJsonObject{}}}},
-                            {QStringLiteral("serverInfo"),
-                             QJsonObject{{QStringLiteral("name"), QStringLiteral("fastshell")},
-                                         {QStringLiteral("version"), QStringLiteral(FASTSHELL_MCP_VERSION_TEXT)}}},
-                            {QStringLiteral("instructions"), instructions()}}));
+        reply(response(id, initializeResult(params)));
     } else if (method == QLatin1String("ping")) {
         reply(response(id, {}));
     } else if (method == QLatin1String("tools/list")) {
@@ -518,30 +682,25 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
             if (s.access == Access::Hidden) continue;
             Text t;
             QString prompt;
-            if (m_host->text(s.id, -1, 1, t) && !t.lines.isEmpty()) prompt = maskSecrets(t.lines.last()).trimmed();
-            QString line = QStringLiteral("%1 %2 \"%3\" access=%4").arg(s.id).arg(s.kind, s.title, accessName(s.access));
-            if (!s.running) line += QStringLiteral(" DISCONNECTED");
-            if (!prompt.isEmpty()) line += QStringLiteral(" prompt=\"%1\"").arg(prompt.left(80));
+            if (m_host->text(s.id, -1, 4, t) && !t.lines.isEmpty()) prompt = maskSecrets(t.lines.last()).trimmed();
+            const Status st = terminalStatus(t.lines, s.running);
+            QString line = QStringLiteral("%1 %2 \"%3\" access=%4 state=%5")
+                               .arg(s.id)
+                               .arg(s.kind, s.title, accessName(s.access), stateName(st.state));
+            if (!st.mode.isEmpty()) line += QLatin1Char('/') + st.mode;
+            if (!prompt.isEmpty() && s.running) line += QStringLiteral(" prompt=\"%1\"").arg(prompt.left(80));
             if (!s.vault.isEmpty()) line += QStringLiteral(" vault=\"%1\"").arg(s.vault);
             if (!s.detail.isEmpty()) line += QStringLiteral(" line=\"%1\"").arg(s.detail);
             if (s.kind == QLatin1String("serial") && serialtools::looksGarbled(prompt)) line += QStringLiteral(" GARBLED");
-            if (isPasswordPrompt(prompt)) line += QStringLiteral(" WAITING_FOR_PASSWORD");
             out << line;
         }
-        done(toolText(out.isEmpty() ? QStringLiteral("No terminal is shared with Claude in FastShell.")
-                                    : QStringLiteral("id type \"title\" access prompt\n") + out.join(QLatin1Char('\n'))));
+        done(toolText(out.isEmpty() ? QStringLiteral("No terminal is shared with Claude in FastShell. Use connect "
+                                                     "name=\"<saved session>\" to open one.")
+                                    : QStringLiteral("id type \"title\" access state prompt\n") + out.join(QLatin1Char('\n'))));
         return;
     }
     if (name == QLatin1String("list_saved_sessions")) {
-        const QString filter = args.value(QStringLiteral("filter")).toString().trimmed();
-        QStringList out;
-        for (const SavedSession &s : m_host->savedSessions()) {
-            const QString line = QStringLiteral("\"%1\" %2%3").arg(s.name, kindTarget(s),
-                                                                   s.folder.isEmpty() ? QString() : QStringLiteral(" [") + s.folder + QLatin1Char(']'));
-            if (filter.isEmpty() || line.contains(filter, Qt::CaseInsensitive)) out << line;
-        }
-        done(toolText(out.isEmpty() ? QStringLiteral("No saved session found (or opening sessions is not allowed in FastShell).")
-                                    : out.join(QLatin1Char('\n'))));
+        done(listSaved(args));
         return;
     }
     if (name == QLatin1String("open_session")) {
@@ -581,6 +740,10 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     }
     if (name == QLatin1String("run_on_sessions")) {
         runOnSessions(args, done);
+        return;
+    }
+    if (name == QLatin1String("connect")) {
+        connectTool(args, done);
         return;
     }
     if (name == QLatin1String("notes")) {
@@ -640,9 +803,7 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         m_seen.insert(session, t.cursorLine);
         QString out = formatOutput(t.lines, format);
         if (from >= 0 && t.lines.size() <= 1) out = QStringLiteral("[Nothing new.] ") + out;
-        if (!t.lines.isEmpty() && isPasswordPrompt(t.lines.last())) {
-            out += QStringLiteral("\n[Password prompt: call wait_for_user.]");
-        }
+        if (const QString note = stateNote(session); !note.isEmpty()) out += QLatin1Char('\n') + note;
         if (info->kind == QLatin1String("serial") && serialtools::looksGarbled(t.lines.mid(std::max<qsizetype>(0, t.lines.size() - 4)).join(QLatin1Char(' ')))) {
             out += QStringLiteral("\n[GARBLED: wrong serial speed? Call serial action=detect.]");
         }
@@ -665,21 +826,36 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     }
 
     if (name == QLatin1String("vault_login")) {
-        if (!info->running) return done(toolError(QStringLiteral("This session is disconnected.")));
+        if (!info->running) return done(toolError(nextStep(*info, status(session))));
         if (info->access == Access::ReadOnly) {
-            return done(toolError(QStringLiteral("This session is read only for Claude.")));
+            return done(toolError(QStringLiteral("This session is read only for Claude: call wait_for_user so that the "
+                                                 "user logs in.")));
         }
-        if (info->vault.isEmpty()) {
-            return done(toolError(QStringLiteral("No vault account Claude may use is linked to this session: call "
-                                                 "wait_for_user so that the user logs in.")));
+        const Status st = status(session);
+        if (st.state != State::Login && st.state != State::Password) {
+            return done(toolError(QStringLiteral("No login or password prompt in this terminal (state=%1, prompt \"%2\").")
+                                      .arg(stateName(st.state), st.prompt.left(80))));
         }
-        auto go = [this, session, done](bool ok) {
+        const QString account = args.value(QStringLiteral("account")).toString().trimmed().left(100);
+        // With the allowed account of this pane, FastShell types it at once (after
+        // the confirmation of an "ask" pane); otherwise the user picks one in a window.
+        const bool direct = !info->vault.isEmpty() && (account.isEmpty() || account.compare(info->vault, Qt::CaseInsensitive) == 0);
+        auto go = [this, session, account, done](bool ok) {
             if (!ok) return done(toolError(QStringLiteral("The user refused.")));
-            m_host->vaultLogin(session, [done](const QString &message, bool error) {
-                done(error ? toolError(message) : toolText(message));
+            Text mark;
+            m_host->text(session, -1, 1, mark);
+            m_host->vaultLogin(session, account, [this, session, mark, done](const QString &message, bool error) {
+                if (error) return done(toolError(message));
+                // Show where the login went: the next prompt, or a refusal.
+                waitSince(session, mark, 15000, [this, session, message, done](const QString &e, const QStringList &lines, bool) {
+                    if (!e.isEmpty()) return done(toolError(message + QLatin1Char('\n') + e));
+                    QString out = message + QLatin1Char('\n') + formatOutput(lines.mid(std::max<qsizetype>(0, lines.size() - 6)), {});
+                    if (const QString note = stateNote(session); !note.isEmpty()) out += QLatin1Char('\n') + note;
+                    done(toolText(out));
+                });
             });
         };
-        if (info->access == Access::Ask) {
+        if (direct && info->access == Access::Ask) {
             m_host->approve(session, QStringLiteral("[Log in with the vault account \"%1\"]").arg(info->vault), go);
         } else {
             go(true);
@@ -696,7 +872,7 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         return;
     }
     if (!info->running) {
-        done(toolError(QStringLiteral("This session is disconnected.")));
+        done(toolError(nextStep(*info, status(session))));
         return;
     }
 
@@ -708,10 +884,11 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         const QRegularExpression re(until, QRegularExpression::CaseInsensitiveOption);
         if (until.size() > 200 || (!until.isEmpty() && !re.isValid())) return done(toolError(QStringLiteral("Invalid until regex.")));
         m_host->attention(session, message);
-        auto finish = [done, format](const QString &error, const QStringList &lines, bool finished) {
+        auto finish = [this, session, done, format](const QString &error, const QStringList &lines, bool finished) {
             if (!error.isEmpty()) return done(toolError(error));
             QString out = formatOutput(lines, format);
             if (!finished) out = QStringLiteral("[The user has not answered yet.]\n") + out;
+            if (const QString note = stateNote(session); !note.isEmpty()) out += QLatin1Char('\n') + note;
             done(toolText(out));
         };
         if (!until.isEmpty()) waitFor(session, re, waitMs, finish);
@@ -744,7 +921,7 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     const double defaultWait = name == QLatin1String("send_keys") ? 1 : 10;
     const int waitMs = int(std::clamp(args.value(QStringLiteral("wait_seconds")).toDouble(defaultWait), 0.0, 120.0) * 1000);
     const auto checkLine = commandError;
-    const QString passwordError = QStringLiteral("The device is asking for a password: call wait_for_user.");
+    const QString passwordError = QStringLiteral("The device is asking for a password. ") + nextStep(*info, status(session));
 
     if (name == QLatin1String("help")) {
         const QString text = args.value(QStringLiteral("text")).toString();
@@ -840,9 +1017,11 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         }
         auto go = [this, session, data, waitMs, done](bool ok) {
             if (!ok) return done(toolError(QStringLiteral("The user refused.")));
-            sendAndWait(session, data, waitMs, false, [done](const QString &error, const QStringList &lines, bool) {
+            sendAndWait(session, data, waitMs, false, [this, session, done](const QString &error, const QStringList &lines, bool) {
                 if (!error.isEmpty()) return done(toolError(error));
-                done(toolText(formatOutput(lines, {})));
+                QString out = formatOutput(lines, {});
+                if (const QString note = stateNote(session); !note.isEmpty()) out += QLatin1Char('\n') + note;
+                done(toolText(out));
             });
         };
         if (info->access == Access::Ask) m_host->approve(session, parts.join(QLatin1Char(' ')), go);
@@ -880,9 +1059,37 @@ void Protocol::runOnSessions(const QJsonObject &args, const Done &done) {
         const int id = v.toInt(-1);
         if (!ids.contains(id)) ids << id;
     }
-    if (ids.isEmpty() || ids.size() > MaxSessionsAtOnce) {
-        return done(toolError(QStringLiteral("Give between 1 and %1 session ids.").arg(MaxSessionsAtOnce)));
+    const bool bySaved = !args.value(QStringLiteral("names")).toArray().isEmpty() ||
+                         !args.value(QStringLiteral("name")).toString().trimmed().isEmpty() ||
+                         !args.value(QStringLiteral("folder")).toString().trimmed().isEmpty() ||
+                         !args.value(QStringLiteral("search")).toString().trimmed().isEmpty();
+    if (ids.size() > MaxSessionsAtOnce || (ids.isEmpty() && !bySaved)) {
+        return done(toolError(QStringLiteral("Give between 1 and %1 session ids, or saved sessions (names, folder or search).")
+                                  .arg(MaxSessionsAtOnce)));
     }
+    if (!ids.isEmpty() && bySaved) return done(toolError(QStringLiteral("Give sessions or saved sessions, not both.")));
+    // Check the commands before opening anything.
+    QStringList commands;
+    for (const QJsonValue &v : args.value(QStringLiteral("commands")).toArray()) commands << v.toString();
+    if (commands.isEmpty() || commands.size() > MaxCommands) {
+        return done(toolError(QStringLiteral("Give between 1 and %1 commands.").arg(MaxCommands)));
+    }
+    for (const QString &c : commands) {
+        if (const QString e = commandError(c); !e.isEmpty()) return done(toolError(e));
+    }
+    if (const QString f = args.value(QStringLiteral("filter")).toString(); !f.isEmpty() && !QRegularExpression(f).isValid()) {
+        return done(toolError(QStringLiteral("Invalid filter regex.")));
+    }
+    if (!bySaved) return runOnIds(ids, args, QString(), done);
+    QJsonObject connectArgs = args;
+    connectArgs.remove(QStringLiteral("session"));
+    connectMany(connectArgs, MaxSessionsAtOnce, [this, args, done](const QList<int> &ready, const QString &report, bool error) {
+        if (error || ready.isEmpty()) return done(toolError(report));
+        runOnIds(ready, args, report + QStringLiteral("\n\n"), done);
+    });
+}
+
+void Protocol::runOnIds(const QList<int> &ids, const QJsonObject &args, const QString &head, const Done &done) {
     QStringList commands;
     for (const QJsonValue &v : args.value(QStringLiteral("commands")).toArray()) commands << v.toString();
     if (commands.isEmpty() || commands.size() > MaxCommands) {
@@ -908,34 +1115,36 @@ void Protocol::runOnSessions(const QJsonObject &args, const Done &done) {
     for (int id : ids) {
         const auto info = std::find_if(all.cbegin(), all.cend(), [id](const SessionInfo &s) { return s.id == id; });
         if (info == all.cend() || info->access == Access::Hidden) {
-            return done(toolError(QStringLiteral("Unknown session %1: call list_sessions.").arg(id)));
+            return done(toolError(head + QStringLiteral("Unknown session %1: call list_sessions.").arg(id)));
         }
-        if (!info->running) return done(toolError(QStringLiteral("Session %1 is disconnected.").arg(id)));
+        if (!info->running) {
+            return done(toolError(head + QStringLiteral("Session %1 is disconnected: call connect session=%1 to reconnect it.").arg(id)));
+        }
         if (info->access == Access::ReadOnly) {
-            return done(toolError(QStringLiteral("Session %1 is read only for Claude.").arg(id)));
+            return done(toolError(head + QStringLiteral("Session %1 is read only for Claude.").arg(id)));
         }
         if (atPasswordPrompt(id)) {
-            return done(toolError(QStringLiteral("Session %1 is asking for a password: call wait_for_user.").arg(id)));
+            return done(toolError(head + QStringLiteral("Session %1 is asking for a password. %2").arg(id).arg(nextStep(*info, status(id)))));
         }
         if (info->access == Access::Ask) ask << id;
         titles << QStringLiteral("%1 \"%2\"").arg(id).arg(info->title);
     }
 
-    auto go = [this, ids, titles, commands, waitMs, stopOnError, format, done](bool ok) {
-        if (!ok) return done(toolError(QStringLiteral("The user refused.")));
+    auto go = [this, ids, titles, commands, waitMs, stopOnError, format, head, done](bool ok) {
+        if (!ok) return done(toolError(head + QStringLiteral("The user refused.")));
         auto results = std::make_shared<QStringList>();
         results->resize(ids.size());
         auto left = std::make_shared<int>(int(ids.size()));
         for (qsizetype i = 0; i < ids.size(); ++i) {
             runCommands(ids.at(i), commands, 0, waitMs, stopOnError, format, QString(),
-                        [i, titles, results, left, done](const QJsonObject &r) {
+                        [i, titles, results, left, head, done](const QJsonObject &r) {
                             const QString text = r.value(QStringLiteral("content")).toArray().at(0).toObject()
                                                      .value(QStringLiteral("text")).toString();
                             (*results)[i] = QStringLiteral("=== %1%2 ===\n%3")
                                                 .arg(titles.at(i), r.value(QStringLiteral("isError")).toBool()
                                                                        ? QStringLiteral(" (error)") : QString(),
                                                      text.trimmed());
-                            if (--*left == 0) done(toolText(results->join(QStringLiteral("\n\n"))));
+                            if (--*left == 0) done(toolText(head + results->join(QStringLiteral("\n\n"))));
                         });
         }
     };
@@ -1111,9 +1320,12 @@ void Protocol::interruptBoot(int session, int methodValue, const QString &until,
 
 void Protocol::runCommands(int session, QStringList commands, int index, int waitMs, bool stopOnError, Format format,
                            QString result, const Done &done) {
-    if (index >= commands.size()) return done(toolText(result));
+    if (index >= commands.size()) {
+        if (const QString note = stateNote(session); !note.isEmpty()) result += QLatin1Char('\n') + note;
+        return done(toolText(result));
+    }
     if (atPasswordPrompt(session)) {
-        result += QStringLiteral("\n[Stopped: the device asks for a password. Call wait_for_user, then run the rest.]");
+        result += QStringLiteral("\n[Stopped before \"%1\": the device asks for a password.]\n").arg(commands.at(index)) + stateNote(session);
         return done(toolText(result));
     }
     const QString command = commands.at(index);
@@ -1139,7 +1351,39 @@ void Protocol::runCommands(int session, QStringList commands, int index, int wai
                         return done(toolText(result));
                     }
                     if (!finished) return done(toolText(result));
-                    runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
+                    // enable / su / sudo: FastShell answers the password prompt with the
+                    // pane's vault account when the user lets Claude use it.
+                    const QString vault = [&] {
+                        if (lines.isEmpty() || !isPasswordPrompt(lines.last()) || !isElevationCommand(command)) return QString();
+                        for (const SessionInfo &s : m_host->sessions()) {
+                            if (s.id == session) return s.vault;
+                        }
+                        return QString();
+                    }();
+                    if (vault.isEmpty()) return runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
+                    Text mark;
+                    m_host->text(session, -1, 1, mark);
+                    m_host->vaultLogin(session, vault, [=, this](const QString &message, bool error) mutable {
+                        if (error) {
+                            result += QStringLiteral("[%1]\n").arg(message);
+                            return runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
+                        }
+                        waitSince(session, mark, std::max(waitMs, 5000),
+                                    [=, this](const QString &e, const QStringList &after, bool) mutable {
+                                        if (!e.isEmpty()) return done(toolError(result + e));
+                                        result += QStringLiteral("[FastShell typed the password of the vault account \"%1\".]\n").arg(vault);
+                                        bool refused = false;
+                                        for (const QString &l : after) refused = refused || isLoginRefused(l) || isErrorLine(l);
+                                        if (refused || (!after.isEmpty() && isPasswordPrompt(after.last()))) {
+                                            result += formatOutput(after, {}) + QLatin1Char('\n');
+                                            result += QStringLiteral("[Refused: %1 command(s) not sent.]\n").arg(commands.size() - index - 1);
+                                            result += stateNote(session);
+                                            return done(toolText(result));
+                                        }
+                                        if (index + 1 >= commands.size()) result += formatOutput(after, {}) + QLatin1Char('\n');
+                                        runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
+                                    });
+                    });
                 });
 }
 
@@ -1165,6 +1409,18 @@ void Protocol::sendAndWait(int session, const QByteArray &data, int waitMs, bool
     poll(wait);
 }
 
+void Protocol::waitSince(int session, const Text &mark, int waitMs,
+                         const std::function<void(const QString &, const QStringList &, bool)> &done) {
+    auto wait = std::make_shared<Wait>();
+    wait->session = session;
+    wait->start = mark.cursorLine;
+    wait->revision = wait->lastRevision = mark.revision;
+    wait->started = wait->lastChange = QDateTime::currentMSecsSinceEpoch();
+    wait->waitMs = waitMs;
+    wait->done = done;
+    poll(wait);
+}
+
 void Protocol::waitFor(int session, const QRegularExpression &until, int waitMs,
                        const std::function<void(const QString &, const QStringList &, bool)> &done) {
     Text before;
@@ -1183,6 +1439,16 @@ void Protocol::waitFor(int session, const QRegularExpression &until, int waitMs,
 void Protocol::poll(const std::shared_ptr<Wait> &w) {
     Text t;
     if (!m_host->text(w->session, -1, 1, t)) return w->done(QStringLiteral("This session is closed."), {}, false);
+    if (!m_host->isRunning(w->session)) {
+        // The connection closed (refused login, reload, cable...): say it at once.
+        Text out;
+        m_host->text(w->session, std::max(w->start, t.cursorLine - 7), 8, out);
+        m_seen.insert(w->session, out.cursorLine);
+        return w->done(QStringLiteral("[Disconnected.]\n%1\nCall connect session=%2 to reconnect it in the same tab.")
+                           .arg(formatOutput(out.lines, {}))
+                           .arg(w->session),
+                       {}, false);
+    }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     if (t.revision != w->lastRevision) {
         w->lastRevision = t.revision;
@@ -1219,6 +1485,453 @@ void Protocol::poll(const std::shared_ptr<Wait> &w) {
         return w->done(QString(), out.lines, finished);
     }
     QTimer::singleShot(pollMs, m_context.get(), [this, w] { poll(w); });
+}
+
+// --- state, next step, connect --------------------------------------------------
+
+Status Protocol::status(int session) const {
+    Text t;
+    m_host->text(session, -1, 4, t);
+    return terminalStatus(t.lines, m_host->isRunning(session));
+}
+
+QString Protocol::nextStep(const SessionInfo &info, const Status &st) const {
+    switch (st.state) {
+    case State::Disconnected:
+        return QStringLiteral("Session %1 is disconnected: call connect session=%1 to reconnect it in the same tab.").arg(info.id);
+    case State::Login:
+    case State::Password: {
+        QString text = st.refused ? QStringLiteral("The last login was refused. ") : QString();
+        if (!info.vault.isEmpty() && !st.refused) {
+            text += QStringLiteral("Call vault_login: FastShell types the vault account \"%1\" (Claude never sees it).").arg(info.vault);
+        } else if (!info.vault.isEmpty()) {
+            text += QStringLiteral("The vault account \"%1\" may be out of date: call wait_for_user so that the user logs in, "
+                                   "and suggest updating it in FastShell's Vault.").arg(info.vault);
+        } else if (!info.vaultLinked.isEmpty() || info.vaultAny) {
+            text += QStringLiteral("Call vault_login: FastShell asks the user which vault account to type (Claude never "
+                                   "sees it). Or wait_for_user if the user types it.");
+        } else {
+            text += QStringLiteral("Call wait_for_user: the user types it. Tip for the user: save the account in FastShell's "
+                                   "Vault (right panel) and tick \"Claude may log in\" so that connect logs in by itself.");
+        }
+        return text;
+    }
+    case State::Confirm:
+        return QStringLiteral("The device asks a question: answer with send_keys (\"y\", \"enter\"...) only if the user agreed "
+                              "to this action, or send_keys [\"ctrl+c\"] to cancel.");
+    case State::Pager:
+        return QStringLiteral("A pager waits: send_keys [\"space\"] for more, or [\"q\"] to stop.");
+    case State::Ready:
+    case State::Busy: break;
+    }
+    return {};
+}
+
+QString Protocol::stateNote(int session) const {
+    const Status st = status(session);
+    if (st.state == State::Ready || st.state == State::Busy) return {};
+    for (const SessionInfo &s : m_host->sessions()) {
+        if (s.id == session) return QStringLiteral("[state: %1] %2").arg(stateName(st.state), nextStep(s, st));
+    }
+    return {};
+}
+
+struct Protocol::LoginWait {
+    int session = 0;
+    bool login = true;
+    bool wake = false;  // a console just opened: Enter once if it stays silent
+    qint64 started = 0;
+    qint64 deadline = 0;
+    qint64 lastChange = 0;
+    std::uint64_t revision = 0;
+    QString vaultTyped;  // the vault account FastShell typed, if any
+    qint64 vaultAt = 0;
+    std::function<void(const QString &, bool)> done;
+};
+
+
+void Protocol::settleLogin(int session, bool login, int timeoutMs, const std::function<void(const QString &, bool)> &done) {
+    auto w = std::make_shared<LoginWait>();
+    w->session = session;
+    w->login = login;
+    w->started = w->lastChange = QDateTime::currentMSecsSinceEpoch();
+    w->deadline = w->started + timeoutMs;
+    w->done = done;
+    for (const SessionInfo &s : m_host->sessions()) {
+        if (s.id == session) w->wake = s.kind == QLatin1String("serial") || s.kind == QLatin1String("telnet");
+    }
+    loginPoll(w);
+}
+
+void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
+    Text t;
+    if (!m_host->text(w->session, -1, 4, t)) return w->done(QStringLiteral("closed"), false);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (t.revision != w->revision) {
+        w->revision = t.revision;
+        w->lastChange = now;
+    }
+    const qint64 quiet = now - w->lastChange;
+    const bool running = m_host->isRunning(w->session);
+    const Status st = terminalStatus(t.lines, running);
+    SessionInfo info;
+    for (const SessionInfo &s : m_host->sessions()) {
+        if (s.id == w->session) info = s;
+    }
+    auto finish = [&](bool ok) {
+        Text out;
+        m_host->text(w->session, -1, 4, out);
+        m_seen.insert(w->session, out.cursorLine);
+        QString text = QStringLiteral("%1: %2").arg(stateName(st.state), st.prompt.isEmpty() ? QStringLiteral("(nothing yet)") : st.prompt);
+        if (!w->vaultTyped.isEmpty()) text += QStringLiteral(" [logged in with the vault account \"%1\"]").arg(w->vaultTyped);
+        if (!ok) {
+            QStringList context = out.lines;
+            if (!context.isEmpty()) context.removeLast();  // the prompt is above
+            const QString before = formatOutput(context, {}).trimmed();
+            if (!before.isEmpty()) text += QLatin1Char('\n') + before;
+            if (const QString next = nextStep(info, st); !next.isEmpty()) text += QLatin1Char('\n') + next;
+        }
+        w->done(text, ok);
+    };
+    const bool timeUp = now >= w->deadline;
+    switch (st.state) {
+    case State::Ready:
+        if (quiet >= promptSettleMs * 2) return finish(true);
+        break;
+    case State::Disconnected:
+        if (now - w->started > 300 || timeUp) return finish(false);
+        break;
+    case State::Login:
+    case State::Password:
+        if (quiet < promptSettleMs * 2 && !timeUp) break;
+        if (w->login && w->vaultTyped.isEmpty() && !info.vault.isEmpty() && info.access != Access::ReadOnly && !st.refused) {
+            w->vaultTyped = info.vault;
+            w->vaultAt = now;
+            m_host->vaultLogin(w->session, info.vault, [this, w](const QString &message, bool error) {
+                if (error) return w->done(message, false);
+                w->lastChange = QDateTime::currentMSecsSinceEpoch();
+                QTimer::singleShot(pollMs, m_context.get(), [this, w] { loginPoll(w); });
+            });
+            return;
+        }
+        // After the user name, FastShell types the password when it is asked.
+        if (!w->vaultTyped.isEmpty() && !st.refused && now - w->vaultAt < 3000 && !timeUp) break;
+        return finish(false);
+    case State::Confirm:
+    case State::Pager:
+        if (quiet >= settleMs || timeUp) return finish(false);
+        break;
+    case State::Busy:
+        // A console prints nothing until Enter ("Press RETURN to get started").
+        if (w->wake && quiet >= 1500) {
+            w->wake = false;
+            if (info.access != Access::ReadOnly) m_host->send(w->session, QByteArrayLiteral("\r"));
+            break;
+        }
+        if (timeUp) return finish(false);
+        break;
+    }
+    if (timeUp) return finish(st.state == State::Ready);
+    QTimer::singleShot(pollMs, m_context.get(), [this, w] { loginPoll(w); });
+}
+
+QJsonObject Protocol::listSaved(const QJsonObject &args) const {
+    const QList<SavedSession> saved = m_host->savedSessions();
+    if (saved.isEmpty()) return toolText(QStringLiteral("No saved session (or opening sessions is not allowed in FastShell)."));
+    const QString filter = args.value(QStringLiteral("filter")).toString().trimmed();
+    const QString folder = args.value(QStringLiteral("folder")).toString().trimmed();
+    const int limit = std::clamp(args.value(QStringLiteral("limit")).toInt(50), 1, 300);
+    const QList<search::Item> items = savedItems(saved);
+
+    QList<int> found;
+    for (int i : search::rank(filter, items)) {
+        if (folder.isEmpty() || folderMatches(saved.at(i).folder, folder)) found << i;
+    }
+    // Folders and their counts (all sessions, or those found).
+    auto folderCounts = [&](const QList<int> &which) {
+        QMap<QString, int> counts;
+        for (int i : which) ++counts[saved.at(i).folder];
+        QStringList lines;
+        for (auto it = counts.cbegin(); it != counts.cend(); ++it) {
+            lines << QStringLiteral("  %1 (%2)").arg(folderLabel(it.key())).arg(it.value());
+        }
+        return lines;
+    };
+    if (found.isEmpty()) {
+        QList<int> all(saved.size());
+        std::iota(all.begin(), all.end(), 0);
+        QStringList out{QStringLiteral("No saved session matches%1%2. Words are searched in any order in the name, folder, "
+                                       "host, system and type; an address may be a prefix (10.1.4.) or a subnet (10.1.4.0/24).")
+                            .arg(filter.isEmpty() ? QString() : QStringLiteral(" \"%1\"").arg(filter),
+                                 folder.isEmpty() ? QString() : QStringLiteral(" in the folder \"%1\"").arg(folder))};
+        out << QStringLiteral("Folders:") << folderCounts(all);
+        return toolText(out.join(QLatin1Char('\n')), true);
+    }
+
+    // Open panes of each saved session.
+    QHash<QString, QStringList> open;
+    for (const SessionInfo &s : m_host->sessions()) {
+        if (s.access == Access::Hidden || s.saved.isEmpty()) continue;
+        open[s.saved.toLower()] << QStringLiteral("session %1 %2").arg(s.id).arg(s.running ? stateName(status(s.id).state)
+                                                                                           : QStringLiteral("disconnected"));
+    }
+
+    QStringList out;
+    if (filter.isEmpty() && found.size() > limit) {
+        // Too many to list: the folders, to search in.
+        out << QStringLiteral("%1 saved sessions%2, by folder:").arg(found.size()).arg(folder.isEmpty() ? QString()
+                                                                                                         : QStringLiteral(" in \"%1\"").arg(folder));
+        out << folderCounts(found);
+        QStringList openLines;
+        for (int i : found) {
+            if (const QStringList o = open.value(saved.at(i).name.toLower()); !o.isEmpty()) {
+                openLines << QStringLiteral("  \"%1\": %2").arg(saved.at(i).name, o.join(QStringLiteral(", ")));
+            }
+        }
+        if (!openLines.isEmpty()) out << QStringLiteral("Already open:") << openLines;
+        out << QStringLiteral("List one with folder=\"...\", or find devices with filter=\"words\" (\"a41 sw\", \"cisco\", "
+                              "\"10.1.4.0/24\"). connect takes the same words, or folder= / search= for several.");
+        return toolText(out.join(QLatin1Char('\n')));
+    }
+
+    // Grouped by folder, the folders in the order of their best match.
+    QStringList order;
+    QHash<QString, QStringList> groups;
+    const QList<int> shown = found.mid(0, limit);
+    for (int i : shown) {
+        const SavedSession &s = saved.at(i);
+        if (!groups.contains(s.folder)) order << s.folder;
+        QString line = QStringLiteral("  \"%1\" %2").arg(s.name, kindTarget(s));
+        if (!s.os.isEmpty()) line += QLatin1Char(' ') + s.os;
+        if (const QStringList o = open.value(s.name.toLower()); !o.isEmpty()) {
+            line += QStringLiteral("  (open: %1)").arg(o.join(QStringLiteral(", ")));
+        }
+        groups[s.folder] << line;
+    }
+    for (const QString &f : order) {
+        out << QStringLiteral("[%1]").arg(folderLabel(f));
+        out << groups.value(f);
+    }
+    if (found.size() > shown.size()) {
+        out << QStringLiteral("... and %1 more: narrow with filter or folder (or a higher limit).").arg(found.size() - shown.size());
+    }
+    return toolText(out.join(QLatin1Char('\n')));
+}
+
+void Protocol::connectTool(const QJsonObject &args, const Done &done) {
+    connectMany(args, MaxOpenAtOnce, [done](const QList<int> &ready, const QString &report, bool error) {
+        if (error) return done(toolError(report));
+        QString text = report;
+        if (!ready.isEmpty()) text += QStringLiteral("\nNew output is marked as read: run_commands / read_output new_only=true from here.");
+        done(ready.isEmpty() ? toolError(text) : toolText(text));
+    });
+}
+
+void Protocol::connectMany(const QJsonObject &args, int maxTargets, const Connected &connected) {
+    const QList<SavedSession> saved = m_host->savedSessions();
+    const QList<search::Item> items = savedItems(saved);
+    QStringList queries;
+    if (const QString n = args.value(QStringLiteral("name")).toString().trimmed(); !n.isEmpty()) queries << n;
+    for (const QJsonValue &v : args.value(QStringLiteral("names")).toArray()) {
+        const QString n = v.toString().trimmed();
+        if (!n.isEmpty() && !queries.contains(n, Qt::CaseInsensitive)) queries << n;
+    }
+    // A whole folder, or every session a search finds: their exact names.
+    const QString folder = args.value(QStringLiteral("folder")).toString().trimmed();
+    const QString query = args.value(QStringLiteral("search")).toString().trimmed();
+    if (!folder.isEmpty() || !query.isEmpty()) {
+        QStringList found;
+        for (int i : search::rank(query, items)) {
+            if (folder.isEmpty() || folderMatches(saved.at(i).folder, folder)) found << saved.at(i).name;
+        }
+        if (found.isEmpty()) {
+            return connected({}, QStringLiteral("No saved session in %1: call list_saved_sessions.")
+                                     .arg(folder.isEmpty() ? QStringLiteral("\"%1\"").arg(query)
+                                                           : QStringLiteral("the folder \"%1\"%2").arg(folder, query.isEmpty() ? QString() : QStringLiteral(" for \"%1\"").arg(query))),
+                             true);
+        }
+        if (found.size() > maxTargets) {
+            return connected({}, QStringLiteral("%1 saved sessions match (at most %2 at once): %3%4. Narrow it (search=\"...\" "
+                                                "inside the folder) or give names.")
+                                     .arg(found.size())
+                                     .arg(maxTargets)
+                                     .arg(QStringLiteral("\"") + found.mid(0, 12).join(QStringLiteral("\", \"")) + QLatin1Char('"'),
+                                          found.size() > 12 ? QStringLiteral("...") : QString()),
+                             true);
+        }
+        for (const QString &n : found) {
+            if (!queries.contains(n, Qt::CaseInsensitive)) queries << n;
+        }
+    }
+    const int sessionArg = args.value(QStringLiteral("session")).toInt(-1);
+    if (queries.isEmpty() && sessionArg < 0) {
+        return connected({}, QStringLiteral("Give name (a saved session), names, folder, search, or session (an open pane)."), true);
+    }
+    if (queries.size() > maxTargets) return connected({}, QStringLiteral("At most %1 sessions at once.").arg(maxTargets), true);
+    const bool login = args.value(QStringLiteral("login")).toBool(true);
+    const bool newTab = args.value(QStringLiteral("new_tab")).toBool(false);
+    const bool sideBySide = args.value(QStringLiteral("side_by_side")).toBool(true) && queries.size() <= MaxOpenAtOnce;
+    const int timeoutMs = int(std::clamp(args.value(QStringLiteral("timeout_seconds")).toDouble(30), 5.0, 120.0) * 1000);
+
+    struct Target {
+        QString label;
+        int id = 0;
+        QString how;  // reused, reconnected, opened
+        bool reconnect = false;
+        QString error;
+        bool askLogin = false;  // an "ask" pane already open: vault_login asks the user first
+    };
+    auto targets = std::make_shared<QList<Target>>();
+    const QList<SessionInfo> open = m_host->sessions();
+    QStringList toOpen;      // saved session names
+    QList<int> openSlots;    // their index in targets
+
+    if (sessionArg >= 0) {
+        const auto it = std::find_if(open.cbegin(), open.cend(), [&](const SessionInfo &s) { return s.id == sessionArg; });
+        if (it == open.cend() || it->access == Access::Hidden) {
+            return connected({}, QStringLiteral("Unknown session %1: call list_sessions.").arg(sessionArg), true);
+        }
+        targets->append({it->title, it->id, it->running ? QStringLiteral("reused") : QStringLiteral("reconnected"), !it->running, {},
+                         it->running && it->access == Access::Ask});
+    }
+    for (const QString &q : queries) {
+        // The saved session it names: the exact name or host, or the one best match
+        // (words in any order, "a41 sw3", an address...).
+        QList<int> tied;
+        const int picked = search::pick(q, items, &tied);
+        const QString name = picked >= 0 ? saved.at(picked).name : QString();
+        if (picked < 0 && !tied.isEmpty()) {
+            QStringList candidates;
+            for (int i : tied.mid(0, 10)) candidates << saved.at(i).name;
+            targets->append({q, 0, {}, false,
+                             QStringLiteral("%1 saved sessions match: \"%2\"%3. Give the exact name, or folder / search to "
+                                            "connect them all.")
+                                 .arg(tied.size())
+                                 .arg(candidates.join(QStringLiteral("\", \"")), tied.size() > 10 ? QStringLiteral("...") : QString()),
+                             false});
+            continue;
+        }
+        // An open pane of that session (or, for a quick connection, with that title / host).
+        const SessionInfo *pane = nullptr;
+        if (!newTab) {
+            for (const SessionInfo &s : open) {
+                if (s.access == Access::Hidden) continue;
+                const bool same = !name.isEmpty() ? s.saved.compare(name, Qt::CaseInsensitive) == 0
+                                                  : search::score(q, {s.title, {}, s.target, {}, s.kind}) >= 95;
+                if (!same) continue;
+                if (!pane || (s.running && !pane->running) || (s.running == pane->running && s.id > pane->id)) pane = &s;
+            }
+        }
+        if (pane) {
+            targets->append({pane->title, pane->id, pane->running ? QStringLiteral("reused") : QStringLiteral("reconnected"),
+                             !pane->running, {}, pane->running && pane->access == Access::Ask});
+        } else if (!name.isEmpty()) {
+            openSlots << int(targets->size());
+            toOpen << name;
+            targets->append({name, 0, QStringLiteral("opened"), false, {}, false});
+        } else {
+            targets->append({q, 0, {}, false,
+                             saved.isEmpty() ? QStringLiteral("no open pane matches, and the user does not let Claude open saved "
+                                                              "sessions (Claude menu in FastShell).")
+                                             : QStringLiteral("no saved session matches: call list_saved_sessions."),
+                             false});
+        }
+    }
+
+    // Report once every pane has settled.
+    auto finishAll = [this, targets, login, timeoutMs, connected] {
+        auto results = std::make_shared<QStringList>();
+        results->resize(targets->size());
+        auto left = std::make_shared<int>(0);
+        auto ready = std::make_shared<QList<int>>();
+        auto report = [targets, results, ready, connected] {
+            QList<int> ordered;  // in the order asked
+            for (const Target &t : *targets) {
+                if (ready->contains(t.id)) ordered << t.id;
+            }
+            connected(ordered, results->join(QLatin1Char('\n')), false);
+        };
+        for (qsizetype i = 0; i < targets->size(); ++i) {
+            const Target &t = targets->at(i);
+            const QString head = targets->size() > 1 || t.id <= 0 ? QStringLiteral("\"%1\": ").arg(t.label) : QString();
+            if (t.id <= 0) {
+                (*results)[i] = head + QStringLiteral("not connected (%1)").arg(t.error);
+                continue;
+            }
+            ++*left;
+        }
+        if (*left == 0) return report();
+        for (qsizetype i = 0; i < targets->size(); ++i) {
+            const Target t = targets->at(i);
+            if (t.id <= 0) continue;
+            const QString head = targets->size() > 1 ? QStringLiteral("\"%1\": ").arg(t.label) : QString();
+            settleLogin(t.id, login && !t.askLogin, timeoutMs, [i, t, head, results, left, ready, report](const QString &text, bool ok) {
+                (*results)[i] = head + QStringLiteral("session %1 (%2) %3").arg(t.id).arg(t.how, text);
+                if (ok) *ready << t.id;
+                if (--*left == 0) report();
+            });
+        }
+    };
+
+    // Reconnect the closed panes (after one confirmation for the "ask" ones), then open the others.
+    auto openThen = [this, targets, toOpen, openSlots, sideBySide, finishAll] {
+        if (toOpen.isEmpty()) return finishAll();
+        auto placed = [targets, openSlots, finishAll](const QList<int> &ids, const QString &error) {
+            for (qsizetype i = 0; i < openSlots.size(); ++i) {
+                Target &t = (*targets)[openSlots.at(i)];
+                t.id = i < ids.size() ? ids.at(i) : 0;
+                if (t.id <= 0) t.error = error.isEmpty() ? QStringLiteral("not opened") : error;
+            }
+            finishAll();
+        };
+        if (toOpen.size() == 1) {
+            m_host->openSaved(toOpen.first(), [placed](int id, const QString &error) { placed({std::max(0, id)}, error); });
+        } else {
+            m_host->openSavedMany(toOpen, sideBySide, placed);
+        }
+    };
+    QList<int> reconnect, ask;
+    for (const Target &t : *targets) {
+        if (!t.reconnect) continue;
+        const auto it = std::find_if(open.cbegin(), open.cend(), [&](const SessionInfo &s) { return s.id == t.id; });
+        if (it == open.cend()) continue;
+        if (it->access == Access::ReadOnly) continue;  // reported as disconnected
+        reconnect << t.id;
+        if (it->access == Access::Ask) ask << t.id;
+    }
+    auto go = [this, targets, reconnect, openThen, connected](bool ok) {
+        if (!ok) return connected({}, QStringLiteral("The user refused to reconnect."), true);
+        for (int id : reconnect) {
+            if (!m_host->reconnect(id)) {
+                for (Target &t : *targets) {
+                    if (t.id == id) t.how = QStringLiteral("could not be reconnected");
+                }
+            }
+        }
+        openThen();
+    };
+    if (ask.isEmpty()) go(true);
+    else m_host->approveMany(ask, QStringLiteral("[Reconnect]"), go);
+}
+
+QByteArray offlineReply(const QByteArray &requestLine, const QString &why) {
+    const QJsonObject request = QJsonDocument::fromJson(requestLine).object();
+    if (!request.contains(QStringLiteral("id"))) return {};
+    const QJsonValue id = request.value(QStringLiteral("id"));
+    const QString method = request.value(QStringLiteral("method")).toString();
+    QJsonObject reply;
+    if (method == QLatin1String("initialize")) {
+        reply = response(id, initializeResult(request.value(QStringLiteral("params")).toObject()));
+    } else if (method == QLatin1String("ping")) {
+        reply = response(id, {});
+    } else if (method == QLatin1String("tools/list")) {
+        reply = response(id, {{QStringLiteral("tools"), toolList()}});
+    } else if (method == QLatin1String("tools/call")) {
+        reply = response(id, toolError(why));
+    } else {
+        reply = errorResponse(id, -32601, QStringLiteral("Method not found"));
+    }
+    return QJsonDocument(reply).toJson(QJsonDocument::Compact);
 }
 
 // --- HTTP -------------------------------------------------------------------

@@ -26,6 +26,14 @@ void Entry::setPassword(const QString &password) {
     protectedPassword = protectSecret(password);
 }
 
+QString Entry::enablePassword() const {
+    return protectedEnable.isEmpty() ? QString() : unprotectSecret(protectedEnable);
+}
+
+void Entry::setEnablePassword(const QString &password) {
+    protectedEnable = password.isEmpty() ? QByteArray() : protectSecret(password);
+}
+
 int Entry::linkStrength(const QString &sessionId, const QString &folder) const {
     if (!sessionId.isEmpty() && sessions.contains(sessionId)) return 2;
     for (const QString &f : folders) {
@@ -39,11 +47,30 @@ Prompt promptKind(const QString &line) {
     if (l.isEmpty() || l.size() > 80) return Prompt::None;
     if (mcp::isPasswordPrompt(l)) return Prompt::Password;
     // "login as:", "Username:", "User Name:", "login:", "User:", "Nom d'utilisateur :"...
-    // Anchored at the end, so "Last login: Tue Nov 24..." does not match.
-    static const QRegularExpression user(
-        QStringLiteral(R"((login as|user ?name|login|user|utilisateur|identifiant)\s*:$)"),
+    return mcp::isUserPrompt(l) ? Prompt::User : Prompt::None;
+}
+
+QString promptUser(const QString &line) {
+    static const QRegularExpression re(
+        QStringLiteral(R"((?:^|\s)([\w.\-]+)@[\w.:\-\[\]]+'s password:\s*$|password for ([\w.\-]+)\s*:\s*$)"),
         QRegularExpression::CaseInsensitiveOption);
-    return user.match(l).hasMatch() ? Prompt::User : Prompt::None;
+    const QRegularExpressionMatch m = re.match(line.trimmed());
+    if (!m.hasMatch()) return {};
+    return m.captured(1).isEmpty() ? m.captured(2) : m.captured(1);
+}
+
+bool wantsEnable(const QStringList &tail) {
+    if (tail.isEmpty() || !mcp::isPasswordPrompt(tail.last()) || !promptUser(tail.last()).isEmpty()) return false;
+    // "Switch>enable" then "Password:", or both on one line ("Switch>en Password:").
+    static const QRegularExpression elevate(QStringLiteral(R"((^|[>#$%\]\s])(en|ena|enab|enabl|enable)(\s+\d{1,2})?\s*$|(^|[>#$%\]\s])su(\s+-)?(\s+[\w.-]+)?\s*$)"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    QString before = tail.last();
+    before = before.left(before.lastIndexOf(QRegularExpression(QStringLiteral(R"(pass)"), QRegularExpression::CaseInsensitiveOption)))
+                 .trimmed();
+    if (before.isEmpty()) {
+        for (qsizetype i = tail.size() - 2; i >= 0 && before.isEmpty(); --i) before = tail.at(i).trimmed();
+    }
+    return elevate.match(before).hasMatch();
 }
 
 QByteArray answer(Prompt prompt, const QString &user, const QString &password) {
@@ -154,6 +181,7 @@ void Store::load() {
             e.name = o.value(QStringLiteral("name")).toString();
             e.user = o.value(QStringLiteral("user")).toString();
             e.protectedPassword = o.value(QStringLiteral("password")).toString().toLatin1();
+            e.protectedEnable = o.value(QStringLiteral("enable")).toString().toLatin1();
             e.note = o.value(QStringLiteral("note")).toString();
             for (const QJsonValue &f : o.value(QStringLiteral("folders")).toArray()) e.folders << f.toString();
             for (const QJsonValue &id : o.value(QStringLiteral("sessions")).toArray()) e.sessions << id.toString();
@@ -170,6 +198,7 @@ bool Store::save() const {
     for (const Entry &e : m_entries) {
         QJsonObject o{{QStringLiteral("id"), e.id}, {QStringLiteral("name"), e.name}, {QStringLiteral("user"), e.user}};
         if (!e.protectedPassword.isEmpty()) o.insert(QStringLiteral("password"), QString::fromLatin1(e.protectedPassword));
+        if (!e.protectedEnable.isEmpty()) o.insert(QStringLiteral("enable"), QString::fromLatin1(e.protectedEnable));
         if (!e.note.isEmpty()) o.insert(QStringLiteral("note"), e.note);
         if (!e.folders.isEmpty()) o.insert(QStringLiteral("folders"), QJsonArray::fromStringList(e.folders));
         if (!e.sessions.isEmpty()) o.insert(QStringLiteral("sessions"), QJsonArray::fromStringList(e.sessions));

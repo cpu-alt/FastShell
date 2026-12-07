@@ -36,6 +36,8 @@ public:
     ~TerminalView() override;
 
     void start();
+    // Starts a finished session again (as Enter does in a disconnected pane).
+    bool restart();
     void copySelection();
     void paste();
     void setTerminalFont(const QFont &font);

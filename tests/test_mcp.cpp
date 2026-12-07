@@ -35,7 +35,13 @@ public:
     QByteArray sent;
 
     QList<mcp::SessionInfo> sessions() const override {
-        return {{7, QStringLiteral("COM4"), QStringLiteral("serial"), true, access, {}, {}}};
+        mcp::SessionInfo s;
+        s.id = 7;
+        s.title = QStringLiteral("COM4");
+        s.kind = QStringLiteral("serial");
+        s.running = true;
+        s.access = access;
+        return {s};
     }
     bool text(int id, std::int64_t from, int maxLines, mcp::Text &out) const override {
         if (id != 7) return false;
@@ -160,7 +166,7 @@ TEST(Mcp, InitializeAndListTools) {
     QJsonObject tools;
     protocol.handle({{QStringLiteral("id"), 2}, {QStringLiteral("method"), QStringLiteral("tools/list")}},
                     [&](const QJsonObject &r) { tools = r; });
-    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 18);
+    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 19);
 }
 
 TEST(Mcp, ListReadAndSend) {
@@ -506,6 +512,8 @@ public:
         mcp::Access access = mcp::Access::Full;
         QStringList screen{QStringLiteral("SW>")};
         std::uint64_t revision = 1;
+        bool running = true;
+        QString saved;  // saved session name
     };
     QMap<int, Pane> panes;
     int approvals = 0;
@@ -515,11 +523,45 @@ public:
     int vaultLogins = 0;
     QStringList saved{QStringLiteral("core-1"), QStringLiteral("core-2")};
     int opened = 0;
+    int reconnects = 0;
+    QStringList vaultAccounts;  // account asked by each vault login ("" = the pane's)
+    bool newPanesAskLogin = false;  // panes opened by openSaved start at "login as:"
+    QMap<QString, QString> folderOf;  // saved session -> folder (default "Lab")
 
     QList<mcp::SessionInfo> sessions() const override {
         QList<mcp::SessionInfo> list;
         for (auto it = panes.cbegin(); it != panes.cend(); ++it) {
-            list << mcp::SessionInfo{it.key(), it->title, QStringLiteral("ssh"), true, it->access, vaults.value(it.key()), QString()};
+            mcp::SessionInfo s;
+            s.id = it.key();
+            s.title = it->title;
+            s.kind = QStringLiteral("ssh");
+            s.running = it->running;
+            s.access = it->access;
+            s.vault = vaults.value(it.key());
+            s.saved = it->saved;
+            s.vaultAny = true;
+            list << s;
+        }
+        return list;
+    }
+    bool isRunning(int id) const override { return panes.contains(id) && panes[id].running; }
+    bool reconnect(int id) override {
+        if (!panes.contains(id) || panes[id].running) return false;
+        ++reconnects;
+        panes[id].running = true;
+        panes[id].screen << QStringLiteral("SW>");
+        ++panes[id].revision;
+        return true;
+    }
+    QList<mcp::SavedSession> savedSessions() const override {
+        QList<mcp::SavedSession> list;
+        for (const QString &n : saved) {
+            mcp::SavedSession s;
+            s.name = n;
+            s.folder = folderOf.value(n, QStringLiteral("Lab"));
+            s.kind = QStringLiteral("ssh");
+            s.target = QStringLiteral("10.0.0.") + n.right(1);
+            list << s;
         }
         return list;
     }
@@ -538,10 +580,17 @@ public:
         if (!panes.contains(id)) return false;
         Pane &p = panes[id];
         if (data.endsWith('\r')) {
-            p.screen.last() += QString::fromUtf8(data.chopped(1));
+            const bool atPassword = mcp::isPasswordPrompt(p.screen.last());
+            if (!atPassword) p.screen.last() += QString::fromUtf8(data.chopped(1));
             if (data == "show version\r") p.screen << QStringLiteral("Model of ") + p.title;
             if (data == "bad\r") p.screen << QStringLiteral("% Invalid input detected");
-            p.screen << QStringLiteral("SW>");
+            if (data == "enable\r") {
+                p.screen << QStringLiteral("Password:");
+            } else if (atPassword) {
+                p.screen << QStringLiteral("SW#");
+            } else {
+                p.screen << (p.screen.last().startsWith(QLatin1String("SW#")) ? QStringLiteral("SW#") : QStringLiteral("SW>"));
+            }
             ++p.revision;
         }
         return true;
@@ -552,8 +601,26 @@ public:
         approvedText = what;
         done(true);
     }
-    void vaultLogin(int, std::function<void(const QString &, bool)> done) override {
+    // Types like FastShell: the user at "login as:", then the password.
+    void vaultLogin(int id, const QString &account, std::function<void(const QString &, bool)> done) override {
         ++vaultLogins;
+        vaultAccounts << account;
+        if (panes.contains(id)) {
+            Pane &p = panes[id];
+            if (p.screen.last() == QLatin1String("login as:")) {
+                p.screen.last() += QStringLiteral(" admin");
+                p.screen << QStringLiteral("admin@10.0.0.1's password:");
+                ++p.revision;
+                // The password follows a moment later.
+                QTimer::singleShot(30, [this, id] {
+                    panes[id].screen << QStringLiteral("SW#");
+                    ++panes[id].revision;
+                });
+            } else if (mcp::isPasswordPrompt(p.screen.last())) {
+                p.screen << QStringLiteral("SW#");
+                ++p.revision;
+            }
+        }
         done(QStringLiteral("typed"), false);
     }
     QString notes() const override { return notesText; }
@@ -564,6 +631,10 @@ public:
     void openSaved(const QString &name, std::function<void(int, const QString &)> done) override {
         if (!saved.contains(name)) return done(-1, QStringLiteral("unknown"));
         ++opened;
+        Pane &p = panes[100 + opened];
+        p.title = name;
+        p.saved = name;
+        p.screen = QStringList{newPanesAskLogin ? QStringLiteral("login as:") : QStringLiteral("SW>")};
         done(100 + opened, QString());
     }
 };
@@ -665,4 +736,268 @@ TEST(Mcp, VaultLogin) {
     host.panes[1].access = mcp::Access::ReadOnly;
     EXPECT_TRUE(isError(call(protocol, QStringLiteral("vault_login"), {{QStringLiteral("session"), 1}})));
     EXPECT_EQ(host.vaultLogins, 1);
+}
+
+TEST(Mcp, TerminalStatus) {
+    using mcp::State;
+    auto state = [](const QStringList &tail, bool running = true) { return mcp::terminalStatus(tail, running).state; };
+    EXPECT_EQ(state({QStringLiteral("Switch#")}), State::Ready);
+    EXPECT_EQ(mcp::terminalStatus({QStringLiteral("SW(config-if)#")}, true).mode, QStringLiteral("config"));
+    EXPECT_EQ(mcp::terminalStatus({QStringLiteral("SW>")}, true).mode, QStringLiteral("user"));
+    EXPECT_EQ(mcp::terminalStatus({QStringLiteral("admin@host:~$")}, true).mode, QStringLiteral("shell"));
+    EXPECT_EQ(state({QStringLiteral("login as:")}), State::Login);
+    EXPECT_EQ(state({QStringLiteral("User Name:")}), State::Login);
+    EXPECT_EQ(state({QStringLiteral("admin@10.0.0.1's password:")}), State::Password);
+    EXPECT_EQ(state({QStringLiteral("Proceed with reload? [confirm]")}), State::Confirm);
+    EXPECT_EQ(state({QStringLiteral("Destination filename [startup-config]?")}), State::Confirm);
+    EXPECT_EQ(state({QStringLiteral("Are you sure you want to continue connecting (yes/no/[fingerprint])?")}), State::Confirm);
+    EXPECT_EQ(state({QStringLiteral("Continue? (y/n)")}), State::Confirm);
+    EXPECT_EQ(state({QStringLiteral(" --More-- ")}), State::Pager);
+    EXPECT_EQ(state({QStringLiteral("Building configuration...")}), State::Busy);
+    EXPECT_EQ(state({QStringLiteral("Switch#")}, false), State::Disconnected);
+    EXPECT_EQ(state({QStringLiteral("[admin@fw] >")}), State::Ready);
+    // A refused login is told apart, and forgotten once a prompt is back.
+    const mcp::Status refused = mcp::terminalStatus({QStringLiteral("Access denied"), QStringLiteral("admin@h's password:")}, true);
+    EXPECT_EQ(refused.state, State::Password);
+    EXPECT_TRUE(refused.refused);
+    EXPECT_FALSE(mcp::terminalStatus({QStringLiteral("Access denied"), QStringLiteral("SW>")}, true).refused);
+    // Secrets never show in the prompt.
+    EXPECT_FALSE(mcp::terminalStatus({QStringLiteral("Password: hunter2")}, true).prompt.contains(QStringLiteral("hunter2")));
+}
+
+TEST(Mcp, ElevationAndRefusal) {
+    for (const char *c : {"enable", "en", "enable 15", "su", "su -", "su root", "sudo -v", "sudo systemctl restart x"}) {
+        EXPECT_TRUE(mcp::isElevationCommand(QString::fromLatin1(c))) << c;
+    }
+    for (const char *c : {"show running-config", "ssh admin@10.0.0.2", "end", "copy run start", "enable secret 5 x", "sudoku"}) {
+        EXPECT_FALSE(mcp::isElevationCommand(QString::fromLatin1(c))) << c;
+    }
+    EXPECT_TRUE(mcp::isLoginRefused(QStringLiteral("Access denied")));
+    EXPECT_TRUE(mcp::isLoginRefused(QStringLiteral("Permission denied, please try again.")));
+    EXPECT_TRUE(mcp::isLoginRefused(QStringLiteral("% Authentication failed")));
+    EXPECT_TRUE(mcp::isLoginRefused(QStringLiteral("% Bad secrets")));
+    EXPECT_TRUE(mcp::isLoginRefused(QStringLiteral("Sorry, try again.")));
+    EXPECT_FALSE(mcp::isLoginRefused(QStringLiteral("Last login: Tue Nov 24 10:00:00 2026")));
+    EXPECT_TRUE(mcp::isUserPrompt(QStringLiteral("login as: ")));
+    EXPECT_FALSE(mcp::isUserPrompt(QStringLiteral("Last login: Tue Nov 24 from 10.0.0.9")));
+}
+
+TEST(Mcp, ConnectOpensAndLogsIn) {
+    app();
+    FleetHost host;
+    host.saved = {QStringLiteral("A41-SW-03 (10.1.4.22)"), QStringLiteral("A42-SW-01 (10.1.4.8)"), QStringLiteral("A42-SW-02 (10.1.4.9)")};
+    host.newPanesAskLogin = true;
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+
+    // Without a vault account Claude may use: it stops at the login prompt and says what to do.
+    QJsonObject r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("A41-SW-03")}});
+    ASSERT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("session 101 (opened) login")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("vault_login")));
+    EXPECT_EQ(host.opened, 1);
+    EXPECT_EQ(host.vaultLogins, 0);
+
+    // With one: FastShell logs in by itself and connect returns at the prompt.
+    host.vaults[101] = QStringLiteral("switches");
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("10.1.4.22")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("session 101 (reused) ready: SW#")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("vault account \"switches\"")));
+    EXPECT_EQ(host.opened, 1);  // the open tab was reused
+    EXPECT_EQ(host.vaultLogins, 1);
+
+    // A part of a name that several sessions share is not guessed.
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("A42")}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("2 saved sessions match")));
+    EXPECT_EQ(host.opened, 1);
+
+    // A disconnected pane is reconnected in place.
+    host.panes[101].running = false;
+    EXPECT_TRUE(textOf(call(protocol, QStringLiteral("list_sessions"), {})).contains(QStringLiteral("state=disconnected")));
+    EXPECT_TRUE(textOf(call(protocol, QStringLiteral("run_commands"),
+                            {{QStringLiteral("session"), 101}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}}))
+                    .contains(QStringLiteral("connect session=101")));
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("session"), 101}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.reconnects, 1);
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("(reconnected) ready")));
+
+    EXPECT_TRUE(isError(call(protocol, QStringLiteral("connect"), {})));
+    EXPECT_TRUE(isError(call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("nothing-like-it")}})));
+}
+
+namespace {
+
+FleetHost &bigFleet(FleetHost &host) {
+    host.saved.clear();
+    for (int floor : {41, 42, 43}) {
+        for (int n = 1; n <= 12; ++n) {
+            const QString name = QStringLiteral("A%1-SW-%2").arg(floor).arg(n, 2, 10, QLatin1Char('0'));
+            host.saved << name;
+            host.folderOf[name] = QStringLiteral("EMF/Switches/A%1").arg(floor);
+        }
+    }
+    host.saved << QStringLiteral("core-1");
+    host.folderOf[QStringLiteral("core-1")] = QStringLiteral("EMF/Core");
+    return host;
+}
+
+}  // namespace
+
+TEST(Mcp, ListSavedSessionsWithManyDevices) {
+    app();
+    FleetHost host;
+    bigFleet(host);
+    host.panes[7].title = QStringLiteral("A42-SW-03");
+    host.panes[7].saved = QStringLiteral("A42-SW-03");
+    mcp::Protocol protocol(&host);
+
+    // 37 sessions, more than the limit: the folders and their counts.
+    QString out = textOf(call(protocol, QStringLiteral("list_saved_sessions"), {{QStringLiteral("limit"), 20}}));
+    EXPECT_TRUE(out.contains(QStringLiteral("37 saved sessions"))) << out.toStdString();
+    EXPECT_TRUE(out.contains(QStringLiteral("EMF/Switches/A41 (12)")));
+    EXPECT_TRUE(out.contains(QStringLiteral("EMF/Core (1)")));
+    EXPECT_TRUE(out.contains(QStringLiteral("\"A42-SW-03\": session 7")));  // already open
+    EXPECT_FALSE(out.contains(QStringLiteral("A41-SW-05")));
+
+    // Words in any order, without the separators and the zeros.
+    out = textOf(call(protocol, QStringLiteral("list_saved_sessions"), {{QStringLiteral("filter"), QStringLiteral("sw3 a42")}}));
+    EXPECT_TRUE(out.contains(QStringLiteral("[EMF/Switches/A42]"))) << out.toStdString();
+    EXPECT_TRUE(out.contains(QStringLiteral("\"A42-SW-03\" ssh")));
+    EXPECT_TRUE(out.contains(QStringLiteral("(open: session 7 ready)")));
+    EXPECT_FALSE(out.contains(QStringLiteral("A41-SW-03")));
+
+    // A folder, grouped, in natural order.
+    out = textOf(call(protocol, QStringLiteral("list_saved_sessions"), {{QStringLiteral("folder"), QStringLiteral("a41")}}));
+    EXPECT_TRUE(out.startsWith(QStringLiteral("[EMF/Switches/A41]"))) << out.toStdString();
+    EXPECT_LT(out.indexOf(QStringLiteral("A41-SW-02")), out.indexOf(QStringLiteral("A41-SW-10")));
+    EXPECT_FALSE(out.contains(QStringLiteral("A42-")));
+
+    // Nothing found: the folders, to help.
+    const QJsonObject none = call(protocol, QStringLiteral("list_saved_sessions"), {{QStringLiteral("filter"), QStringLiteral("b22")}});
+    EXPECT_TRUE(isError(none));
+    EXPECT_TRUE(textOf(none).contains(QStringLiteral("EMF/Core (1)")));
+}
+
+TEST(Mcp, ConnectAndRunByFolderOrSearch) {
+    app();
+    FleetHost host;
+    bigFleet(host);
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+
+    // Words that find one device.
+    QJsonObject r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("a43 sw 7")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.panes.value(101).saved, QStringLiteral("A43-SW-07"));
+
+    // Too many in a folder for connect (8 at most): not opened, the names given.
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("folder"), QStringLiteral("A41")}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("12 saved sessions match")));
+    EXPECT_EQ(host.opened, 1);
+
+    // A search inside a folder.
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("folder"), QStringLiteral("A41")},
+                                                    {QStringLiteral("search"), QStringLiteral("sw-1")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.opened, 5);  // A41-SW-01, 10, 11 and 12
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("A41-SW-12")));
+
+    // run_on_sessions on a whole folder: connects (reusing the open tabs), then runs.
+    r = call(protocol, QStringLiteral("run_on_sessions"), {{QStringLiteral("folder"), QStringLiteral("Switches/A41")},
+                                                            {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.opened, 13);  // only A41-SW-10 to 12 were new
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of A41-SW-12")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of A41-SW-01")));
+
+    // A bad command opens nothing.
+    r = call(protocol, QStringLiteral("run_on_sessions"), {{QStringLiteral("folder"), QStringLiteral("A42")},
+                                                            {QStringLiteral("commands"), QJsonArray{QStringLiteral("username a password x")}}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_EQ(host.opened, 13);
+}
+
+TEST(Mcp, ConnectAskPaneDoesNotTypeWithoutConfirmation) {
+    app();
+    FleetHost host;
+    host.panes[5].title = QStringLiteral("core-1");
+    host.panes[5].saved = QStringLiteral("core-1");
+    host.panes[5].access = mcp::Access::Ask;
+    host.panes[5].screen = QStringList{QStringLiteral("login as:")};
+    host.vaults[5] = QStringLiteral("core");
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    const QJsonObject r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("core-1")}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Call vault_login")));
+    EXPECT_EQ(host.vaultLogins, 0);
+}
+
+TEST(Mcp, EnableIsAnsweredFromTheVault) {
+    app();
+    FleetHost host;
+    host.panes[1].title = QStringLiteral("core-1");
+    host.vaults[1] = QStringLiteral("core");
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    QJsonObject r = call(protocol, QStringLiteral("run_commands"),
+                         {{QStringLiteral("session"), 1},
+                          {QStringLiteral("commands"), QJsonArray{QStringLiteral("enable"), QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("FastShell typed the password of the vault account \"core\"")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of core-1")));
+    EXPECT_EQ(host.vaultLogins, 1);
+
+    // Without an account Claude may use, the batch stops at the password prompt with the next step.
+    host.panes[2].title = QStringLiteral("core-2");
+    r = call(protocol, QStringLiteral("run_commands"),
+             {{QStringLiteral("session"), 2},
+              {QStringLiteral("commands"), QJsonArray{QStringLiteral("enable"), QStringLiteral("show version")}}});
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("[state: password]")));
+    EXPECT_FALSE(textOf(r).contains(QStringLiteral("Model of core-2")));
+    EXPECT_EQ(host.vaultLogins, 1);
+}
+
+TEST(Mcp, VaultLoginAsksTheUserWithoutAllowedAccount) {
+    app();
+    FleetHost host;
+    host.panes[3].title = QStringLiteral("fw");
+    host.panes[3].screen = QStringList{QStringLiteral("login as:")};
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    const QJsonObject r = call(protocol, QStringLiteral("vault_login"),
+                               {{QStringLiteral("session"), 3}, {QStringLiteral("account"), QStringLiteral("firewall")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    ASSERT_EQ(host.vaultAccounts.size(), 1);
+    EXPECT_EQ(host.vaultAccounts.first(), QStringLiteral("firewall"));  // FastShell asks the user, with this suggestion
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("SW#")));
+}
+
+TEST(Mcp, OfflineBridgeKeepsTheTools) {
+    const QByteArray init = mcp::offlineReply(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})",
+                                              QStringLiteral("closed"));
+    EXPECT_TRUE(init.contains("\"instructions\""));
+    EXPECT_TRUE(init.contains("2025-06-18"));
+    const QByteArray list = mcp::offlineReply(R"({"jsonrpc":"2.0","id":2,"method":"tools/list"})", QStringLiteral("closed"));
+    EXPECT_TRUE(list.contains("\"connect\""));
+    EXPECT_TRUE(list.contains("\"run_commands\""));
+    const QJsonObject call = QJsonDocument::fromJson(mcp::offlineReply(
+        R"({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_sessions"}})", QStringLiteral("FastShell is closed"))).object();
+    const QJsonObject result = call.value(QStringLiteral("result")).toObject();
+    EXPECT_TRUE(result.value(QStringLiteral("isError")).toBool());
+    EXPECT_TRUE(textOf(result).contains(QStringLiteral("FastShell is closed")));
+    EXPECT_TRUE(mcp::offlineReply(R"({"jsonrpc":"2.0","method":"notifications/initialized"})", QStringLiteral("x")).isEmpty());
 }

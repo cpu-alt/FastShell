@@ -31,6 +31,8 @@ public:
     static void setAutomaticChecks(bool on);
 
 private:
+    // Shows the error of a failed self-update (update.log), once. True if it failed.
+    bool reportPreviousUpdate();
     void check(bool interactive);
     void offer(const update::Release &release, bool interactive);
     void install(const update::Release &release);

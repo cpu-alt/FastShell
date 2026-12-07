@@ -182,16 +182,26 @@ void MainWindow::setClaudeEnabled(bool on) {
 }
 
 void MainWindow::showClaudeConnection() {
+    // Recommended: FastShell itself as a stdio bridge. No key in Claude's
+    // configuration, Claude keeps its tools while FastShell is closed (it gets
+    // the reason) and the first call starts FastShell.
+    QString bridge = QStringLiteral("\"%1\" --mcp-stdio").arg(QDir::toNativeSeparators(QApplication::applicationFilePath()));
+    if (QSettings().format() == QSettings::IniFormat) {
+        bridge += QStringLiteral(" --data-dir \"%1\"").arg(QDir::toNativeSeparators(SessionStore::dataDirectory()));
+    }
+    const QString command = QStringLiteral("claude mcp remove --scope user fastshell\nclaude mcp add --scope user fastshell -- %1").arg(bridge);
     const QString url = QStringLiteral("http://127.0.0.1:%1/mcp").arg(claudePort());
     const QString token = QString::fromLatin1(claudeToken());
-    const QString command = QStringLiteral("claude mcp add --transport http --scope user fastshell %1 --header \"Authorization: Bearer %2\"")
-                                .arg(url, token);
+    const QString httpCommand = QStringLiteral("claude mcp add --transport http --scope user fastshell %1 --header \"Authorization: Bearer %2\"")
+                                    .arg(url, token);
 
     QDialog dialog(this);
     dialog.setWindowTitle(tr("Connect Claude Code"));
     auto *layout = new QVBoxLayout(&dialog);
-    auto *intro = new QLabel(tr("Run this command once in a terminal where Claude Code is installed, then restart "
-                                "Claude Code. The key is like a password for your terminals: do not share it."),
+    auto *intro = new QLabel(tr("Run these two commands once in a terminal where Claude Code is installed (the first one "
+                                "only removes an older FastShell entry: ignore its error), then restart Claude Code. "
+                                "Claude then keeps FastShell's tools even while FastShell is closed, and starts it "
+                                "when it needs a terminal."),
                              &dialog);
     intro->setWordWrap(true);
     layout->addWidget(intro);
@@ -199,8 +209,19 @@ void MainWindow::showClaudeConnection() {
     edit->setReadOnly(true);
     edit->setMinimumSize(640, 90);
     layout->addWidget(edit);
+    auto *other = new QLabel(tr("Other way, over HTTP with a key (FastShell must be open when Claude Code starts; the "
+                                "key is like a password for your terminals, do not share it):"),
+                             &dialog);
+    other->setWordWrap(true);
+    other->setStyleSheet(QStringLiteral("color:%1").arg(style::current().muted.name()));
+    layout->addWidget(other);
+    auto *httpEdit = new QPlainTextEdit(httpCommand, &dialog);
+    httpEdit->setReadOnly(true);
+    httpEdit->setMaximumHeight(60);
+    layout->addWidget(httpEdit);
     auto *note = new QLabel(tr("Claude only sees the panes you share (right click on a tab or a pane title > Claude "
-                               "access). It never sees or types passwords: when a device asks for one, type it yourself."),
+                               "access). It never sees passwords: FastShell types the Vault accounts you allow, or "
+                               "asks you which one to use; otherwise you type them yourself."),
                             &dialog);
     note->setWordWrap(true);
     layout->addWidget(note);
@@ -309,7 +330,12 @@ QList<mcp::SessionInfo> MainWindow::sessions() const {
         }
         s.running = v->isRunning();
         s.access = claudeAccess(v);
+        const SessionInfo &info = m_sessions.value(v);
+        if (!info.id.isEmpty()) s.saved = info.name;
+        s.target = info.type == SessionInfo::Type::Serial ? info.serialPort : info.host;
         if (const vault::Entry *e = vaultEntryFor(v, true)) s.vault = e->name;
+        else if (const vault::Entry *any = vaultEntryFor(v, false)) s.vaultLinked = any->name;
+        s.vaultAny = m_vault && !m_vault->entries().isEmpty();
         if (auto *serial = qobject_cast<SerialBackend *>(v->backend())) {
             s.detail = serial->options().port + QLatin1Char(' ') + serial->options().summary();
         }
@@ -327,6 +353,18 @@ bool MainWindow::text(int id, std::int64_t from, int maxLines, mcp::Text &out) c
     out.revision = snap.revision;
     out.lines = maskVaultPasswords(v, snap.lines);
     return true;
+}
+
+bool MainWindow::isRunning(int id) const {
+    TerminalView *v = claudeView(id);
+    return v && claudeAccess(v) != mcp::Access::Hidden && v->isRunning();
+}
+
+bool MainWindow::reconnect(int id) {
+    TerminalView *v = claudeView(id);
+    const mcp::Access access = v ? claudeAccess(v) : mcp::Access::Hidden;
+    if (!v || access == mcp::Access::Hidden || access == mcp::Access::ReadOnly) return false;
+    return v->restart();
 }
 
 bool MainWindow::send(int id, const QByteArray &data) {
@@ -382,7 +420,13 @@ void MainWindow::attention(int id, const QString &message) {
     if (!v) return;
     if (TabPage *page = pageOf(v)) m_tabs->setCurrentWidget(page);
     v->setFocus();
-    m_statusMessage->setText(tr("Claude: %1").arg(message));
+    QString text = tr("Claude: %1").arg(message);
+    const TerminalView::TextSnapshot snap = v->textSnapshot(-1, 1);
+    const vault::Entry *entry = vaultEntryFor(v, false);
+    if (entry && !snap.lines.isEmpty() && vault::promptKind(snap.lines.last()) != vault::Prompt::None) {
+        text += tr("  (Ctrl+Shift+L types the vault account \"%1\")").arg(entry->name);
+    }
+    m_statusMessage->setText(text);
     QApplication::alert(this);  // flashes the taskbar button
     raise();
     activateWindow();
@@ -396,6 +440,7 @@ QList<mcp::SavedSession> MainWindow::savedSessions() const {
         mcp::SavedSession saved;
         saved.name = s.name;
         saved.folder = s.folder;
+        saved.os = s.os;
         switch (s.type) {
         case SessionInfo::Type::Serial:
             saved.kind = QStringLiteral("serial");

@@ -134,6 +134,11 @@ void ConPty::start(int rows, int columns) {
     STARTUPINFOEXW startup{};
     startup.StartupInfo.cb = sizeof(startup);
     startup.lpAttributeList = list;
+    // No standard handles: the shell then uses the pseudo console. Without
+    // this flag it would get FastShell's own handles when they are redirected
+    // (FastShell started by a program, e.g. the Claude stdio bridge) and read
+    // and write there instead of in the terminal.
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
 
     QString commandLine = quoteArgument(QDir::toNativeSeparators(m_options.program));
     for (const QString &arg : m_options.arguments) {

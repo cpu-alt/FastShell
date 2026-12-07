@@ -126,6 +126,13 @@ void TerminalView::start() {
     m_backend->start(m_screen->rows(), m_screen->columns());
 }
 
+bool TerminalView::restart() {
+    if (!m_finished || !m_factory) return false;
+    message(QString(), "0");
+    start();
+    return true;
+}
+
 void TerminalView::userSend(const QByteArray &data) {
     if (m_broadcast) {
         Q_EMIT broadcastInput(data);  // the tab sends it to every pane
@@ -725,10 +732,7 @@ void TerminalView::keyPressEvent(QKeyEvent *event) {
     }
 
     if (m_finished) {
-        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
-            message(QString(), "0");
-            start();
-        }
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) restart();
         return;
     }
 

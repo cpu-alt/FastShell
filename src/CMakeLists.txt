@@ -58,6 +58,7 @@ qt_add_executable(fastshell WIN32 MACOSX_BUNDLE
     app/Fun.h app/Fun.cpp
     app/UpdateCheck.h app/UpdateCheck.cpp
     app/McpProtocol.h app/McpProtocol.cpp
+    app/SessionSearch.h app/SessionSearch.cpp
     app/McpServer.h app/McpServer.cpp
     app/McpStdioBridge.h app/McpStdioBridge.cpp
     app/CloudTunnel.h app/CloudTunnel.cpp

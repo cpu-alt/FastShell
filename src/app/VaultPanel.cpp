@@ -247,6 +247,20 @@ bool VaultPanel::editDialog(vault::Entry &entry, const QString &title) {
     connect(show, &QAction::toggled, password, [password](bool on) {
         password->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password);
     });
+    auto *enable = new QLineEdit(&dialog);
+    enable->setEchoMode(QLineEdit::Password);
+    enable->setPlaceholderText(entry.protectedEnable.isEmpty() ? tr("optional: after enable / su, if different")
+                                                               : tr("(unchanged)"));
+    enable->setToolTip(tr("Typed at the password prompt that follows \"enable\" or \"su\". Empty: the login "
+                          "password is used there too."));
+    QAction *showEnable = enable->addAction(style::icon(style::Glyph::Eye), QLineEdit::TrailingPosition);
+    showEnable->setText(tr("Show"));
+    showEnable->setCheckable(true);
+    connect(showEnable, &QAction::toggled, enable, [enable](bool on) {
+        enable->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password);
+    });
+    auto *clearEnable = new QCheckBox(tr("Remove the enable password"), &dialog);
+    clearEnable->setVisible(!entry.protectedEnable.isEmpty());
     auto *note = new QPlainTextEdit(entry.note, &dialog);
     note->setFixedHeight(48);
 
@@ -285,13 +299,18 @@ bool VaultPanel::editDialog(vault::Entry &entry, const QString &title) {
         item->setCheckState(0, entry.sessions.contains(s.id) ? Qt::Checked : Qt::Unchecked);
     }
     links->expandAll();
-    auto *claude = new QCheckBox(tr("Claude may log in with this account (FastShell types it, Claude never sees it)"), &dialog);
+    auto *claude = new QCheckBox(tr("Claude may log in with this account where it is used (FastShell types it, Claude "
+                                    "never sees it)"), &dialog);
     claude->setChecked(entry.claude);
+    claude->setToolTip(tr("Claude's connect then logs in by itself on the sessions ticked above, and answers enable / "
+                          "su / sudo. Elsewhere, Claude has to ask you."));
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
     auto *form = new QFormLayout(&dialog);
     form->addRow(tr("Name:"), name);
     form->addRow(tr("User:"), user);
     form->addRow(tr("Password:"), password);
+    form->addRow(tr("Enable password:"), enable);
+    if (!entry.protectedEnable.isEmpty()) form->addRow(QString(), clearEnable);
     form->addRow(tr("Note:"), note);
     auto *linksHint = new QLabel(tr("A ticked folder covers its sub-folders and their sessions. The account of a "
                                     "session comes first in the Vault panel, in bold."),
@@ -313,6 +332,8 @@ bool VaultPanel::editDialog(vault::Entry &entry, const QString &title) {
     entry.user = user->text().trimmed();
     if (entry.name.isEmpty()) entry.name = entry.user.isEmpty() ? tr("Account") : entry.user;
     if (!password->text().isEmpty()) entry.setPassword(password->text());
+    if (!enable->text().isEmpty()) entry.setEnablePassword(enable->text());
+    else if (clearEnable->isChecked()) entry.setEnablePassword(QString());
     entry.note = note->toPlainText().trimmed();
     entry.folders.clear();
     entry.sessions.clear();

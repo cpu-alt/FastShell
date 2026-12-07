@@ -45,7 +45,16 @@ public:
     bool approveAnswer = true;
     QString approved;
 
-    QList<mcp::SessionInfo> sessions() const override { return {{5, QStringLiteral("COM4"), kind, true, access, QString(), detail}}; }
+    QList<mcp::SessionInfo> sessions() const override {
+        mcp::SessionInfo s;
+        s.id = 5;
+        s.title = QStringLiteral("COM4");
+        s.kind = kind;
+        s.running = true;
+        s.access = access;
+        s.detail = detail;
+        return {s};
+    }
     bool text(int id, std::int64_t from, int maxLines, mcp::Text &out) const override {
         if (id != 5) return false;
         out.cursorLine = screen.size() - 1;

@@ -16,6 +16,7 @@
 #include <QTimer>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLineEdit>
 #include <QMap>
 #include <QMenu>
@@ -28,6 +29,7 @@
 #include "app/Icons.h"
 #include "app/ManageDialogs.h"
 #include "app/SessionDialog.h"
+#include "app/SessionSearch.h"
 #include "app/TerminalView.h"
 
 namespace {
@@ -122,8 +124,17 @@ SessionPanel::SessionPanel(SessionStore *store, QWidget *parent) : QWidget(paren
     });
 
     m_filter = new QLineEdit(this);
-    m_filter->setPlaceholderText(tr("Filter"));
+    m_filter->setPlaceholderText(tr("Search: a41 sw3, 10.1.4.0/24, cisco..."));
     m_filter->setClearButtonEnabled(true);
+    m_filter->setToolTip(tr("Words in any order, found in the name, folder, host, system or type.\n"
+                            "An address may be a prefix (10.1.4.) or a subnet (10.1.4.0/24).\n"
+                            "Enter: open the best match. Ctrl+Enter: open all the matches side by side.\n"
+                            "Down: go to the list. Esc: clear."));
+    m_filter->installEventFilter(this);
+    m_hint = new QLabel(this);
+    m_hint->setStyleSheet(QStringLiteral("QLabel { color: palette(placeholder-text); font-size: 11px; }"));
+    m_hint->setWordWrap(true);
+    m_hint->hide();
 
     m_tree = new SessionTree(this);
     m_tree->setHeaderHidden(true);
@@ -141,6 +152,7 @@ SessionPanel::SessionPanel(SessionStore *store, QWidget *parent) : QWidget(paren
     layout->setSpacing(4);
     layout->addWidget(m_quick);
     layout->addWidget(m_filter);
+    layout->addWidget(m_hint);
     layout->addWidget(m_tree);
 
     connect(m_filter, &QLineEdit::textChanged, this, &SessionPanel::applyFilter);
@@ -243,22 +255,111 @@ void SessionPanel::rebuild() {
 
 void SessionPanel::applyFilter() {
     const QString text = m_filter->text().trimmed();
+    // Score of each session shown in the tree (in tree order).
+    QList<QPair<int, QTreeWidgetItem *>> scored;
     std::function<bool(QTreeWidgetItem *)> visit = [&](QTreeWidgetItem *item) -> bool {
         bool any = false;
         for (int i = 0; i < item->childCount(); ++i) {
             any |= visit(item->child(i));
         }
-        bool match = text.isEmpty() || item->text(0).contains(text, Qt::CaseInsensitive)
-                  || item->toolTip(0).contains(text, Qt::CaseInsensitive);
+        bool match = text.isEmpty();
         if (item->data(0, KindRole).toInt() != SessionItem) {
             match = text.isEmpty() || any;
             if (!text.isEmpty() && any) item->setExpanded(true);
+        } else if (!match) {
+            search::Item entry{item->text(0), folderOf(item), {}, {}, {}};
+            if (const SessionInfo *s = m_store->find(item->data(0, KeyRole).toString())) {
+                entry.host = s->type == SessionInfo::Type::Serial ? s->serialPort : s->host;
+                entry.os = s->os;
+                if (const DeviceProfile *profile = m_store->findProfile(s->profileId)) entry.os += QLatin1Char(' ') + profile->tag;
+                entry.kind = s->typeName();
+            } else {
+                entry.kind = QStringLiteral("local shell");
+            }
+            int score = search::score(text, entry);
+            // Also the user name and the rest of the tooltip, as before.
+            if (score == 0 && item->toolTip(0).contains(text, Qt::CaseInsensitive)) score = 10;
+            match = score > 0;
+            if (match) scored.append({score, item});
         }
         item->setHidden(!match);
         return match;
     };
     for (int i = 0; i < m_tree->topLevelItemCount(); ++i) {
         visit(m_tree->topLevelItem(i));
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+    m_matches.clear();
+    for (const auto &m : scored) m_matches << m.second;
+
+    if (text.isEmpty()) {
+        m_hint->hide();
+        return;
+    }
+    if (m_matches.isEmpty()) {
+        m_hint->setText(tr("No session found."));
+    } else {
+        // The best match is selected: Enter opens it.
+        m_tree->setCurrentItem(m_matches.first());
+        m_tree->scrollToItem(m_matches.first());
+        m_hint->setText(m_matches.size() == 1
+                            ? tr("Enter: open \"%1\".").arg(m_matches.first()->text(0))
+                            : tr("%n sessions. Enter: open \"%1\". Ctrl+Enter: all side by side.", nullptr, int(m_matches.size()))
+                                  .arg(m_matches.first()->text(0)));
+    }
+    m_hint->show();
+}
+
+QList<QTreeWidgetItem *> SessionPanel::matches() const {
+    return m_matches;
+}
+
+void SessionPanel::focusSearch() {
+    m_filter->setFocus(Qt::ShortcutFocusReason);
+    m_filter->selectAll();
+}
+
+bool SessionPanel::eventFilter(QObject *watched, QEvent *event) {
+    if (watched != m_filter || event->type() != QEvent::KeyPress) return QWidget::eventFilter(watched, event);
+    const auto *key = static_cast<QKeyEvent *>(event);
+    switch (key->key()) {
+    case Qt::Key_Return:
+    case Qt::Key_Enter: {
+        if (m_filter->text().trimmed().isEmpty() || m_matches.isEmpty()) return true;
+        if (key->modifiers() & Qt::ControlModifier) {
+            QList<SessionInfo> all;
+            for (QTreeWidgetItem *item : std::as_const(m_matches)) {
+                if (const SessionInfo *s = m_store->find(item->data(0, KeyRole).toString())) all << *s;
+            }
+            if (all.size() > 1) Q_EMIT openSideBySideRequested(all);
+            else if (all.size() == 1) Q_EMIT openRequested(all.first(), QString());
+            return true;
+        }
+        // The selected session if the user moved to another one, else the best.
+        QTreeWidgetItem *item = m_tree->currentItem();
+        if (!item || item->isHidden() || item->data(0, KindRole).toInt() != SessionItem) item = m_matches.first();
+        openItem(item);
+        return true;
+    }
+    case Qt::Key_Down:
+    case Qt::Key_Up:
+        // Moves in the list without leaving the search field.
+        if (!m_matches.isEmpty() || m_filter->text().trimmed().isEmpty()) {
+            m_tree->setFocus(Qt::TabFocusReason);
+            if (!m_tree->currentItem() || m_tree->currentItem()->isHidden()) {
+                for (QTreeWidgetItemIterator it(m_tree, QTreeWidgetItemIterator::NotHidden); *it; ++it) {
+                    m_tree->setCurrentItem(*it);
+                    break;
+                }
+            }
+            return true;
+        }
+        return false;
+    case Qt::Key_Escape:
+        if (m_filter->text().isEmpty()) return false;
+        m_filter->clear();
+        return true;
+    default: return false;
     }
 }
 

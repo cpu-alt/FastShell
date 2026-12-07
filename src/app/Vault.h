@@ -31,8 +31,14 @@ struct Entry {
     // 2 = linked to this session, 1 = to its folder (or a parent), 0 = not.
     int linkStrength(const QString &sessionId, const QString &folder) const;
 
+    // Optional privileged password, typed after "enable" or "su" when it
+    // differs from the login password (Cisco enable secret...).
+    QByteArray protectedEnable;  // DPAPI blob, base64
+
     QString password() const;
     void setPassword(const QString &password);
+    QString enablePassword() const;  // empty: the login password serves
+    void setEnablePassword(const QString &password);
 };
 
 // What the last terminal line asks for.
@@ -42,6 +48,13 @@ Prompt promptKind(const QString &line);
 // What to type for a prompt. Empty when the entry cannot answer it (no user
 // for a user prompt, nothing asked).
 QByteArray answer(Prompt prompt, const QString &user, const QString &password);
+
+// The user a password prompt names: "admin@10.0.0.1's password:" -> admin,
+// "[sudo] password for nathan:" -> nathan. Empty when it names nobody.
+QString promptUser(const QString &line);
+// The password prompt follows "enable" or "su" (the last lines of the
+// terminal, the prompt last): the privileged password is asked.
+bool wantsEnable(const QStringList &tail);
 
 class Store : public QObject {
     Q_OBJECT
