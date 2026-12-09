@@ -155,6 +155,15 @@ Données utilisateur : `%APPDATA%\EMF NET\FastShell\sessions.json` (+ QSettings 
   `vault::promptUser` : jamais le mot de passe d'un autre utilisateur que celui nommé par l'invite.
   Les mots de passe tapés sont masqués dans ce que Claude lit (`maskVaultPasswords`). Ctrl+Shift+L =
   compte lié à la session courante.
+  **Logins refusés** : après un compte tapé pour Claude (`connect`, `vault_login`), `Protocol::watchLogin`
+  suit la réponse (`mcp::loginResult` : message de refus, invite redemandée ou connexion fermée = refus ;
+  prompt = accepté ; 25 s au plus). Refus → `Host::loginRefused` (retenu par appareil dans `Entry::refused`,
+  clé `mcp::deviceKey` = hôte / COM ; effacé par un succès, un nouveau mot de passe, un choix de
+  l'utilisateur ou *Forget the refusals*) et `state=login_refused` ; `SessionInfo::vaultRefused` empêche de
+  le retaper. Compteur par appareil en mémoire : `maxLoginFailures` (3) en `loginFailureWindowMs` (15 min)
+  → `state=login_blocked`, ni login ni reconnexion (`claude/maxLoginFailures`, `claude/loginFailureMinutes`).
+  Recherche de comptes : `vault::find` (panneau, fenêtre *Claude wants to log in*) et l'outil MCP
+  `vault_accounts` (jamais de secret).
   **Test de bout en bout (Windows)** : dossier portable dans le scratchpad avec `sessions.json`
   (session `local` qui lance `powershell -File fakedev.ps1` : `login as:`, `password:`, `enable`),
   `vault.json` (mots de passe DPAPI faits en PowerShell :
