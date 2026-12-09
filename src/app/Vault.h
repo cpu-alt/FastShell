@@ -8,9 +8,13 @@
 #pragma once
 
 #include <QByteArray>
+#include <QDateTime>
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <QString>
+
+#include "app/SessionSearch.h"
 
 namespace vault {
 
@@ -39,7 +43,32 @@ struct Entry {
     void setPassword(const QString &password);
     QString enablePassword() const;  // empty: the login password serves
     void setEnablePassword(const QString &password);
+
+    // Devices that refused this account (mcp::deviceKey: "10.1.4.42") and
+    // when (ISO date). FastShell does not type it there again by itself;
+    // a new password, a successful login or the user clears it.
+    QMap<QString, QString> refused;
 };
+
+// A saved session as the vault search sees it.
+struct Device {
+    QString id;
+    QString name;
+    QString folder;
+    QString host;  // address or COM port
+    QString os;
+};
+
+// The devices an account is used for: linked directly or in a linked folder.
+QList<Device> covered(const Entry &entry, const QList<Device> &devices);
+// What a search looks into for an account: its name, user, folders, note and
+// the names, addresses and systems of the devices it covers.
+search::Item searchItem(const Entry &entry, const QList<Device> &devices);
+// Indexes of the entries a query finds, best first ("fs a42", "radius",
+// "10.1.4."); every entry, in order, for an empty query.
+QList<int> find(const QString &query, const QList<Entry> &entries, const QList<Device> &devices);
+// "2026-12-09T14:02:00" -> "2026-12-09 14:02".
+QString shortDate(const QString &iso);
 
 // What the last terminal line asks for.
 enum class Prompt { None, User, Password };
@@ -72,6 +101,12 @@ public:
     const Entry *forSession(const QString &sessionId, const QString &folder, bool claudeOnly = false) const;
     // Keeps the links valid after a folder rename / session removal.
     void renameFolder(const QString &from, const QString &to);
+    // A device refused / accepted this account (see Entry::refused).
+    // device empty in clearRefused: every device.
+    void markRefused(const QString &id, const QString &device, const QDateTime &when);
+    void clearRefused(const QString &id, const QString &device = QString());
+    // When device refused this account ("" if it did not).
+    QString refusedOn(const QString &id, const QString &device) const;
 
     QString filePath() const;
     void load();

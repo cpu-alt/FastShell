@@ -26,6 +26,7 @@ public:
     void setToken(const QByteArray &token) { m_token = token; }
     // Cloud access: also accept /mcp/<secret> (see mcp::checkHttp). Empty = off.
     void setRemoteSecret(const QByteArray &secret) { m_remoteSecret = secret; }
+    mcp::Protocol &protocol() { return m_protocol; }
 
 private:
     void onConnection();

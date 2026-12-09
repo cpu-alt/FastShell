@@ -747,6 +747,7 @@ TerminalView *MainWindow::createView(const SessionInfo &session, const QString &
         m_sessions.remove(view);
         m_sftp.remove(view);
         m_vaultTyped.remove(view);
+        m_vaultLast.remove(view);
     });
     connect(view, &TerminalView::titleChanged, this, [this, view] {
         if (TabPage *page = pageOf(view); page && page->activeView() == view) refreshTabTitle(page);

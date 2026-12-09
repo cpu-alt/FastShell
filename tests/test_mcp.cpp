@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QTimer>
 
 #include "app/CloudTunnel.h"
@@ -33,6 +34,8 @@ public:
     bool approveAnswer = true;
     int approvals = 0;
     QByteArray sent;
+    bool ignoreCtrlU = false;     // FS FSOS 2.2: Ctrl+U does nothing
+    bool ignoreBackspace = false; // and a device that ignores BS/DEL too
 
     QList<mcp::SessionInfo> sessions() const override {
         mcp::SessionInfo s;
@@ -69,8 +72,15 @@ public:
             screen << QStringLiteral("  edge   Edge port") << QStringLiteral("Switch>") + partial;
             ++revision;
         } else if (data == "\x15") {
-            screen.last() = QStringLiteral("Switch>");
-            ++revision;
+            if (!ignoreCtrlU) {
+                screen.last() = QStringLiteral("Switch>");
+                ++revision;
+            }
+        } else if (!data.isEmpty() && (data.count(char(0x08)) == data.size() || data.count(char(0x7f)) == data.size())) {
+            if (!ignoreBackspace) {
+                for (int i = 0; i < data.size() && screen.last().size() > 7; ++i) screen.last().chop(1);
+                ++revision;
+            }
         }
         return true;
     }
@@ -166,7 +176,7 @@ TEST(Mcp, InitializeAndListTools) {
     QJsonObject tools;
     protocol.handle({{QStringLiteral("id"), 2}, {QStringLiteral("method"), QStringLiteral("tools/list")}},
                     [&](const QJsonObject &r) { tools = r; });
-    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 19);
+    EXPECT_EQ(tools[QStringLiteral("result")][QStringLiteral("tools")].toArray().size(), 20);
 }
 
 TEST(Mcp, ListReadAndSend) {
@@ -449,6 +459,21 @@ TEST(Mcp, BatchHelpAndFollow) {
     EXPECT_EQ(textOf(r), QStringLiteral("  edge   Edge port"));
     EXPECT_EQ(host.screen.last(), QStringLiteral("Switch>"));
 
+    // A device that ignores Ctrl+U (FS S3400, FSOS 2.2.0F): Backspaces empty the line.
+    host.ignoreCtrlU = true;
+    r = call(protocol, QStringLiteral("help"), {{QStringLiteral("session"), 7}, {QStringLiteral("text"), QStringLiteral("spanning-tree mode ")}});
+    EXPECT_EQ(textOf(r), QStringLiteral("  edge   Edge port"));
+    EXPECT_EQ(host.screen.last(), QStringLiteral("Switch>"));
+    EXPECT_TRUE(host.sent.contains(QByteArray(19, char(0x08))));
+
+    // Nothing clears the line: said in the result.
+    host.ignoreBackspace = true;
+    r = call(protocol, QStringLiteral("help"), {{QStringLiteral("session"), 7}, {QStringLiteral("text"), QStringLiteral("vlan ")}});
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("WARNING: the device did not clear")));
+    EXPECT_EQ(host.screen.last(), QStringLiteral("Switch>vlan "));
+    host.ignoreCtrlU = host.ignoreBackspace = false;
+    host.screen.last() = QStringLiteral("Switch>");
+
     // A secret in a batch: nothing is sent.
     host.access = mcp::Access::Full;
     const QByteArray before = host.sent;
@@ -524,9 +549,28 @@ public:
     QStringList saved{QStringLiteral("core-1"), QStringLiteral("core-2")};
     int opened = 0;
     int reconnects = 0;
-    QStringList vaultAccounts;  // account asked by each vault login ("" = the pane's)
+    QStringList vaultAsked;  // account asked by each vault login ("" = the pane's)
     bool newPanesAskLogin = false;  // panes opened by openSaved start at "login as:"
     QMap<QString, QString> folderOf;  // saved session -> folder (default "Lab")
+    // Panes whose device refuses the vault account (RADIUS reject), and whether
+    // it then closes the connection (SSH after "Access denied").
+    QSet<int> refuses;
+    bool closeOnRefusal = false;
+    bool reconnectAsksLogin = false;  // a reconnected pane starts at "login as:"
+    // What FastShell told the host, and what the host remembers (like the vault).
+    QStringList refusedLog, acceptedLog;
+    QMap<int, QString> refusedOn;  // pane -> date the pane's account was refused
+    QList<mcp::VaultAccount> accounts;
+
+    void loginRefused(int id, const QString &account) override {
+        refusedLog << QStringLiteral("%1:%2").arg(id).arg(account);
+        refusedOn[id] = QStringLiteral("2026-12-09 14:02");
+    }
+    void loginAccepted(int id, const QString &account) override {
+        acceptedLog << QStringLiteral("%1:%2").arg(id).arg(account);
+        refusedOn.remove(id);
+    }
+    QList<mcp::VaultAccount> vaultAccounts() const override { return accounts; }
 
     QList<mcp::SessionInfo> sessions() const override {
         QList<mcp::SessionInfo> list;
@@ -540,6 +584,7 @@ public:
             s.vault = vaults.value(it.key());
             s.saved = it->saved;
             s.vaultAny = true;
+            if (!s.vault.isEmpty()) s.vaultRefused = refusedOn.value(it.key());
             list << s;
         }
         return list;
@@ -549,7 +594,7 @@ public:
         if (!panes.contains(id) || panes[id].running) return false;
         ++reconnects;
         panes[id].running = true;
-        panes[id].screen << QStringLiteral("SW>");
+        panes[id].screen << (reconnectAsksLogin ? QStringLiteral("login as:") : QStringLiteral("SW>"));
         ++panes[id].revision;
         return true;
     }
@@ -604,8 +649,22 @@ public:
     // Types like FastShell: the user at "login as:", then the password.
     void vaultLogin(int id, const QString &account, std::function<void(const QString &, bool)> done) override {
         ++vaultLogins;
-        vaultAccounts << account;
-        if (panes.contains(id)) {
+        vaultAsked << account;
+        if (panes.contains(id) && refuses.contains(id)) {
+            // The password is refused a moment after it was typed.
+            Pane &p = panes[id];
+            if (p.screen.last() == QLatin1String("login as:")) {
+                p.screen.last() += QStringLiteral(" admin");
+                p.screen << QStringLiteral("admin@10.0.0.1's password:");
+                ++p.revision;
+            }
+            QTimer::singleShot(40, [this, id] {
+                Pane &q = panes[id];
+                q.screen << QStringLiteral("Access denied") << QStringLiteral("admin@10.0.0.1's password:");
+                if (closeOnRefusal) q.running = false;
+                ++q.revision;
+            });
+        } else if (panes.contains(id)) {
             Pane &p = panes[id];
             if (p.screen.last() == QLatin1String("login as:")) {
                 p.screen.last() += QStringLiteral(" admin");
@@ -981,8 +1040,8 @@ TEST(Mcp, VaultLoginAsksTheUserWithoutAllowedAccount) {
     const QJsonObject r = call(protocol, QStringLiteral("vault_login"),
                                {{QStringLiteral("session"), 3}, {QStringLiteral("account"), QStringLiteral("firewall")}});
     ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
-    ASSERT_EQ(host.vaultAccounts.size(), 1);
-    EXPECT_EQ(host.vaultAccounts.first(), QStringLiteral("firewall"));  // FastShell asks the user, with this suggestion
+    ASSERT_EQ(host.vaultAsked.size(), 1);
+    EXPECT_EQ(host.vaultAsked.first(), QStringLiteral("firewall"));  // FastShell asks the user, with this suggestion
     EXPECT_TRUE(textOf(r).contains(QStringLiteral("SW#")));
 }
 
@@ -1000,4 +1059,191 @@ TEST(Mcp, OfflineBridgeKeepsTheTools) {
     EXPECT_TRUE(result.value(QStringLiteral("isError")).toBool());
     EXPECT_TRUE(textOf(result).contains(QStringLiteral("FastShell is closed")));
     EXPECT_TRUE(mcp::offlineReply(R"({"jsonrpc":"2.0","method":"notifications/initialized"})", QStringLiteral("x")).isEmpty());
+}
+
+TEST(Mcp, LoginResultFromTheLines) {
+    using mcp::LoginResult;
+    auto result = [](const QStringList &lines, bool running = true) { return mcp::loginResult(lines, running); };
+    // Still waiting: the password prompt answered, nothing more yet (a RADIUS server may be slow).
+    EXPECT_EQ(result({QStringLiteral("login as: admin"), QStringLiteral("admin@10.1.4.42's password:")}), LoginResult::Pending);
+    EXPECT_EQ(result({QStringLiteral("Username: admin")}), LoginResult::Pending);
+    // Logged in: a command prompt, even after a banner that says "denied".
+    EXPECT_EQ(result({QStringLiteral("Password:"), QStringLiteral("Unauthorized access denied."), QStringLiteral("A42-SW-02#")}),
+              LoginResult::Accepted);
+    EXPECT_EQ(result({QStringLiteral("admin@h's password:"), QStringLiteral("admin@host:~$")}), LoginResult::Accepted);
+    // Refused: a message...
+    for (const char *msg : {"Access denied", "% Authentication failed", "% Login invalid", "Login incorrect",
+                            "Authentication failed!", "% Bad passwords", "Login failed", "Invalid username or password",
+                            "Permission denied, please try again."}) {
+        EXPECT_EQ(result({QStringLiteral("Password:"), QString::fromLatin1(msg), QStringLiteral("Username:")}), LoginResult::Refused) << msg;
+    }
+    // ...the password asked again, the user name asked again (FS, Cisco), or the connection closed.
+    EXPECT_EQ(result({QStringLiteral("Password:"), QStringLiteral(""), QStringLiteral("Password:")}), LoginResult::Refused);
+    EXPECT_EQ(result({QStringLiteral("User Name:admin"), QStringLiteral("Password:"), QStringLiteral(""), QStringLiteral("User Name:")}),
+              LoginResult::Refused);
+    EXPECT_EQ(result({QStringLiteral("login as: admin"), QStringLiteral("admin@h's password:")}, false), LoginResult::Refused);
+    // The user prompt FastShell answered is not a second one.
+    EXPECT_EQ(result({QStringLiteral("login as:")}), LoginResult::Pending);
+    EXPECT_EQ(mcp::deviceKey(QStringLiteral(" 10.1.4.42 "), QStringLiteral("A42-SW-02")), QStringLiteral("10.1.4.42"));
+    EXPECT_EQ(mcp::deviceKey(QString(), QStringLiteral("A42-SW-02")), QStringLiteral("saved:a42-sw-02"));
+}
+
+TEST(Mcp, ConnectDoesNotRetryARefusedLogin) {
+    app();
+    // 2026-12-09: the vault account "admin access default" refused by RADIUS on
+    // three FS switches, then the connection closed. connect must not type it again.
+    FleetHost host;
+    host.saved = {QStringLiteral("A42-SW-02")};
+    host.newPanesAskLogin = true;
+    host.reconnectAsksLogin = true;
+    host.refuses = {101};
+    host.closeOnRefusal = true;
+    host.vaults[101] = QStringLiteral("admin access default");
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    protocol.loginAnswerMs = 2000;
+
+    QJsonObject r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("A42-SW-02")}});
+    ASSERT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("login_refused"))) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("do not retry")));
+    EXPECT_EQ(host.vaultLogins, 1);
+    EXPECT_EQ(host.refusedLog, QStringList{QStringLiteral("101:admin access default")});
+
+    // The next connect reconnects the closed pane, but does not type the account again.
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("A42-SW-02")}});
+    ASSERT_TRUE(isError(r));
+    EXPECT_EQ(host.reconnects, 1);
+    EXPECT_EQ(host.vaultLogins, 1);
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("login_refused")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("refused here on 2026-12-09 14:02"))) << textOf(r).toStdString();
+    // Nor does vault_login, nor run_on_sessions.
+    r = call(protocol, QStringLiteral("vault_login"), {{QStringLiteral("session"), 101}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).startsWith(QStringLiteral("state=login_refused")));
+    r = call(protocol, QStringLiteral("run_on_sessions"), {{QStringLiteral("names"), QJsonArray{QStringLiteral("A42-SW-02")}},
+                                                            {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_EQ(host.vaultLogins, 1);
+    const QString list = textOf(call(protocol, QStringLiteral("list_sessions"), {}));
+    EXPECT_TRUE(list.contains(QStringLiteral("state=login_refused"))) << list.toStdString();
+    EXPECT_TRUE(list.contains(QStringLiteral("vault_refused=\"2026-12-09 14:02\"")));
+    EXPECT_TRUE(list.contains(QStringLiteral("failed_logins=1/3")));
+
+    // The user fixed the account (new password = refusal forgotten): it logs in, and the success is told.
+    host.refuses.clear();
+    host.refusedOn.clear();
+    r = call(protocol, QStringLiteral("vault_login"), {{QStringLiteral("session"), 101}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.vaultLogins, 2);
+    EXPECT_EQ(host.acceptedLog, QStringList{QStringLiteral("101:")});
+    EXPECT_FALSE(textOf(call(protocol, QStringLiteral("list_sessions"), {})).contains(QStringLiteral("failed_logins")));
+}
+
+TEST(Mcp, StopsAfterTooManyFailedLogins) {
+    app();
+    FleetHost host;
+    host.panes[1].title = QStringLiteral("A43-SW-02");
+    host.panes[1].saved = QStringLiteral("A43-SW-02");
+    host.panes[1].screen = QStringList{QStringLiteral("login as:")};
+    host.refuses = {1};
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    protocol.loginAnswerMs = 2000;
+    protocol.maxLoginFailures = 2;
+
+    // Accounts the user picks (no account allowed here): each refusal counts.
+    for (int i = 0; i < 2; ++i) {
+        const QJsonObject r = call(protocol, QStringLiteral("vault_login"),
+                                   {{QStringLiteral("session"), 1}, {QStringLiteral("account"), QStringLiteral("other")}});
+        ASSERT_TRUE(isError(r));
+        EXPECT_TRUE(textOf(r).contains(QStringLiteral("state=login_refused"))) << textOf(r).toStdString();
+    }
+    EXPECT_EQ(host.vaultLogins, 2);
+    EXPECT_EQ(host.refusedLog.size(), 2);
+    // The limit is reached: nothing is typed any more.
+    QJsonObject r = call(protocol, QStringLiteral("vault_login"),
+                         {{QStringLiteral("session"), 1}, {QStringLiteral("account"), QStringLiteral("other")}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).startsWith(QStringLiteral("state=login_blocked"))) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("FS switches block SSH")));
+    EXPECT_EQ(host.vaultLogins, 2);
+    // Nor is the device reconnected.
+    host.panes[1].running = false;
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("session"), 1}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("login_blocked")));
+    EXPECT_EQ(host.reconnects, 0);
+    // Once the window has passed, it may try again.
+    protocol.loginFailureWindowMs = 1;
+    QTimer::singleShot(5, [] {});
+    const qint64 end = QDateTime::currentMSecsSinceEpoch() + 20;
+    while (QDateTime::currentMSecsSinceEpoch() < end) QCoreApplication::processEvents();
+    host.refuses.clear();
+    host.reconnectAsksLogin = false;
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("session"), 1}});
+    EXPECT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.reconnects, 1);
+}
+
+TEST(Mcp, FindsVaultAccounts) {
+    app();
+    FleetHost host;
+    host.panes[3].title = QStringLiteral("A42-SW-02");
+    host.panes[3].screen = QStringList{QStringLiteral("User Name:")};
+    mcp::VaultAccount radius;
+    radius.name = QStringLiteral("RADIUS AD");
+    radius.user = QStringLiteral("nwitz");
+    radius.claude = true;
+    radius.links = {QStringLiteral("folder EMF/Switches")};
+    radius.searchName = radius.name;
+    radius.searchFolder = QStringLiteral("nwitz EMF/Switches A42-SW-02 C24-SW-01");
+    radius.searchHost = QStringLiteral("10.1.4.42 10.1.0.60");
+    radius.searchOs = QStringLiteral("fs");
+    mcp::VaultAccount local;
+    local.name = QStringLiteral("admin access default");
+    local.user = QStringLiteral("admin");
+    local.links = {QStringLiteral("folder EMF/Switches")};
+    local.refused = {QStringLiteral("10.1.4.42 (2026-12-09 14:02)")};
+    local.searchName = local.name;
+    local.searchFolder = QStringLiteral("admin EMF/Switches A42-SW-02");
+    local.searchHost = QStringLiteral("10.1.4.42");
+    local.searchOs = QStringLiteral("fs");
+    mcp::VaultAccount firewall;
+    firewall.name = QStringLiteral("Firewall admin");
+    firewall.user = QStringLiteral("fwadmin");
+    firewall.searchName = firewall.name;
+    firewall.searchFolder = QStringLiteral("fwadmin EMF/Firewall B22-FW-02");
+    firewall.searchHost = QStringLiteral("10.0.2.1");
+    firewall.searchOs = QStringLiteral("sonicwall");
+    host.accounts = {radius, local, firewall};
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    protocol.loginAnswerMs = 1000;
+
+    QString out = textOf(call(protocol, QStringLiteral("vault_accounts"), {{QStringLiteral("filter"), QStringLiteral("fs a42")}}));
+    EXPECT_TRUE(out.contains(QStringLiteral("\"RADIUS AD\" user=nwitz claude=yes"))) << out.toStdString();
+    EXPECT_TRUE(out.contains(QStringLiteral("REFUSED by: 10.1.4.42 (2026-12-09 14:02)")));
+    EXPECT_FALSE(out.contains(QStringLiteral("Firewall")));
+    out = textOf(call(protocol, QStringLiteral("vault_accounts"), {{QStringLiteral("filter"), QStringLiteral("10.0.2.1")}}));
+    EXPECT_TRUE(out.startsWith(QStringLiteral("\"Firewall admin\""))) << out.toStdString();
+    EXPECT_TRUE(isError(call(protocol, QStringLiteral("vault_accounts"), {{QStringLiteral("filter"), QStringLiteral("cisco")}})));
+    EXPECT_EQ(textOf(call(protocol, QStringLiteral("vault_accounts"), {})).count(QStringLiteral("\" user=")), 3);
+    // Never a password in what Claude reads.
+    EXPECT_FALSE(out.contains(QStringLiteral("password"), Qt::CaseInsensitive));
+
+    // vault_login takes words: the account they find is suggested to the user.
+    QJsonObject r = call(protocol, QStringLiteral("vault_login"), {{QStringLiteral("session"), 3}, {QStringLiteral("account"), QStringLiteral("radius")}});
+    EXPECT_EQ(host.vaultAsked.value(0), QStringLiteral("RADIUS AD"));
+    // Words that find several: not guessed, nothing typed.
+    r = call(protocol, QStringLiteral("vault_login"), {{QStringLiteral("session"), 3}, {QStringLiteral("account"), QStringLiteral("a42")}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("2 vault accounts match"))) << textOf(r).toStdString();
+    EXPECT_EQ(host.vaultLogins, 1);
 }

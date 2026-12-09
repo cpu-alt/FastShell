@@ -136,3 +136,90 @@ TEST(Vault, KnowsWhenEnableIsAsked) {
     EXPECT_FALSE(vault::wantsEnable({QStringLiteral("user@host:~$ sudo -v"), QStringLiteral("[sudo] password for user:")}));
     EXPECT_FALSE(vault::wantsEnable({QStringLiteral("SW>enable")}));
 }
+
+TEST(Vault, RemembersRefusedDevices) {
+    QTemporaryDir dir;
+    ASSERT_TRUE(dir.isValid());
+    SessionStore::setDataDirectory(dir.path());
+    vault::Store store;
+    vault::Entry e;
+    e.name = QStringLiteral("admin access default");
+    e.user = QStringLiteral("admin");
+    e.setPassword(QStringLiteral("old-Secret1"));
+    store.upsert(e);
+    const QString id = store.entries().first().id;
+    const QDateTime when(QDate(2026, 12, 9), QTime(14, 2));
+    store.markRefused(id, QStringLiteral("10.1.4.42"), when);
+    store.markRefused(id, QStringLiteral("10.1.4.43"), when);
+    EXPECT_EQ(vault::shortDate(store.refusedOn(id, QStringLiteral("10.1.4.42"))), QStringLiteral("2026-12-09 14:02"));
+    EXPECT_TRUE(store.refusedOn(id, QStringLiteral("10.1.4.99")).isEmpty());
+
+    // Kept in vault.json, without any secret in clear.
+    {
+        vault::Store loaded;
+        loaded.load();
+        ASSERT_EQ(loaded.entries().size(), 1);
+        EXPECT_EQ(loaded.entries().first().refused.size(), 2);
+        EXPECT_FALSE(loaded.refusedOn(id, QStringLiteral("10.1.4.43")).isEmpty());
+    }
+    // One device accepted it.
+    store.clearRefused(id, QStringLiteral("10.1.4.43"));
+    EXPECT_TRUE(store.refusedOn(id, QStringLiteral("10.1.4.43")).isEmpty());
+    EXPECT_FALSE(store.refusedOn(id, QStringLiteral("10.1.4.42")).isEmpty());
+
+    // Editing the account without a new password keeps the refusals...
+    vault::Entry edited = *store.find(id);
+    edited.note = QStringLiteral("RADIUS only");
+    store.upsert(edited);
+    EXPECT_FALSE(store.refusedOn(id, QStringLiteral("10.1.4.42")).isEmpty());
+    // ...a new password forgets them.
+    edited = *store.find(id);
+    edited.setPassword(QStringLiteral("new-Secret2"));
+    store.upsert(edited);
+    EXPECT_TRUE(store.find(id)->refused.isEmpty());
+
+    store.markRefused(id, QStringLiteral("10.1.4.42"), when);
+    store.clearRefused(id);
+    EXPECT_TRUE(store.find(id)->refused.isEmpty());
+    SessionStore::setDataDirectory(QString());
+}
+
+TEST(Vault, SearchesAccountsByNameUserFolderAndDevice) {
+    QList<vault::Entry> entries(4);
+    entries[0].name = QStringLiteral("admin access default");
+    entries[0].user = QStringLiteral("admin");
+    entries[0].sessions << QStringLiteral("s-old");
+    entries[1].name = QStringLiteral("RADIUS AD");
+    entries[1].user = QStringLiteral("nwitz");
+    entries[1].folders << QStringLiteral("EMF/Switches");
+    entries[2].name = QStringLiteral("Firewall");
+    entries[2].user = QStringLiteral("fwadmin");
+    entries[2].sessions << QStringLiteral("s-fw");
+    entries[3].name = QStringLiteral("Linux servers");
+    entries[3].user = QStringLiteral("root");
+    entries[3].folders << QStringLiteral("EMF/Servers");
+    const QList<vault::Device> devices{
+        {QStringLiteral("s-a42"), QStringLiteral("A42-SW-02"), QStringLiteral("EMF/Switches/A42"), QStringLiteral("10.1.4.42"), QStringLiteral("fs")},
+        {QStringLiteral("s-c24"), QStringLiteral("C24-SW-01"), QStringLiteral("EMF/Switches/C24"), QStringLiteral("10.1.0.60"), QStringLiteral("fs")},
+        {QStringLiteral("s-old"), QStringLiteral("300-SW-01"), QStringLiteral("EMF/Cisco"), QStringLiteral("10.1.4.30"), QStringLiteral("cisco")},
+        {QStringLiteral("s-fw"), QStringLiteral("B22-FW-02"), QStringLiteral("EMF/Firewall"), QStringLiteral("10.0.2.1"), QStringLiteral("sonicwall")},
+        {QStringLiteral("s-web"), QStringLiteral("web-01"), QStringLiteral("EMF/Servers"), QStringLiteral("10.1.0.10"), QStringLiteral("ubuntu")},
+    };
+    auto names = [&](const QString &query) {
+        QStringList out;
+        for (int i : vault::find(query, entries, devices)) out << entries.at(i).name;
+        return out;
+    };
+    EXPECT_EQ(names(QString()).size(), 4);  // no search: all, in order
+    EXPECT_EQ(names(QStringLiteral("radius")), QStringList{QStringLiteral("RADIUS AD")});
+    EXPECT_EQ(names(QStringLiteral("a42 sw2")), QStringList{QStringLiteral("RADIUS AD")});      // a device in its folder
+    EXPECT_EQ(names(QStringLiteral("fs")), QStringList{QStringLiteral("RADIUS AD")});           // the system of its devices
+    EXPECT_EQ(names(QStringLiteral("cisco")), QStringList{QStringLiteral("admin access default")});
+    EXPECT_EQ(names(QStringLiteral("10.0.2.1")), QStringList{QStringLiteral("Firewall")});      // an address
+    EXPECT_EQ(names(QStringLiteral("10.1.0.0/24")), (QStringList{QStringLiteral("RADIUS AD"), QStringLiteral("Linux servers")}));
+    EXPECT_EQ(names(QStringLiteral("root")), QStringList{QStringLiteral("Linux servers")});     // the user
+    EXPECT_EQ(names(QStringLiteral("servers web")), QStringList{QStringLiteral("Linux servers")});
+    EXPECT_TRUE(names(QStringLiteral("b22 switch")).isEmpty());
+    // The name first: "admin" names an account before the users that start with it.
+    EXPECT_EQ(names(QStringLiteral("admin")).value(0), QStringLiteral("admin access default"));
+}
