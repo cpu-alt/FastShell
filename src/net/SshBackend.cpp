@@ -1,6 +1,8 @@
 // Copyright 2026 FastShell contributors. Apache-2.0.
 #include "net/SshBackend.h"
 
+#include "net/CliLogin.h"
+
 #include <algorithm>
 #include <chrono>
 #include <memory>
@@ -175,6 +177,21 @@ void SshBackend::run() {
 
     std::unique_ptr<char[]> buffer(new char[ReadBufferSize]);
     ssh_channel ch = channel.get();
+    // A second login of the switch CLI (FS S3200): answered once with the
+    // account typed for SSH. The copy of the password goes when it is done.
+    CliLogin cliLogin(connection.user, connection.password);
+    const auto shellOpened = std::chrono::steady_clock::now();
+    auto received = [&](const char *data, int length) {
+        appendData(data, length);
+        if (!cliLogin.active()) return;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - shellOpened).count();
+        const QByteArray keys = cliLogin.onOutput(data, length, ms);
+        for (qsizetype offset = 0; offset < keys.size();) {
+            const int w = ssh_channel_write(ch, keys.constData() + offset, uint32_t(keys.size() - offset));
+            if (w == SSH_ERROR) break;
+            offset += w;
+        }
+    };
     auto lastActivity = std::chrono::steady_clock::now();  // data in or out
     auto lastKeepalive = lastActivity;
     while (!m_stop) {
@@ -190,6 +207,8 @@ void SshBackend::run() {
         if (resize) {
             ssh_channel_change_pty_size(ch, columns, rows);
         }
+        // The user (or Claude) takes over; not the terminal answering a query (ESC...).
+        if (!out.isEmpty() && out.at(0) != '\x1b') cliLogin.onUserInput();
         for (qsizetype offset = 0; offset < out.size();) {
             const int n = ssh_channel_write(ch, out.constData() + offset, uint32_t(out.size() - offset));
             if (n == SSH_ERROR) {
@@ -204,14 +223,14 @@ void SshBackend::run() {
         const bool quiet = std::chrono::steady_clock::now() - lastActivity > std::chrono::seconds(3);
         const int n = ssh_channel_read_timeout(ch, buffer.get(), ReadBufferSize, 0, quiet ? IdleReadTimeoutMs : ReadTimeoutMs);
         if (n > 0) {
-            appendData(buffer.get(), n);
+            received(buffer.get(), n);
         } else if (n == SSH_ERROR) {
             Q_EMIT errorOccurred(tr("Connection lost: %1").arg(QString::fromUtf8(ssh_get_error(s))));
             return;
         }
         const int e = ssh_channel_read_nonblocking(ch, buffer.get(), ReadBufferSize, 1);
         if (e > 0) {
-            appendData(buffer.get(), e);
+            received(buffer.get(), e);
         }
         const auto now = std::chrono::steady_clock::now();
         if (n > 0 || e > 0 || !out.isEmpty()) {

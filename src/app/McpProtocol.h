@@ -274,6 +274,11 @@ private:
     // help: empties the command line back to prompt (Ctrl+U, then Backspaces
     // for devices that ignore it). done(true) once the line is empty.
     void clearHelpLine(int session, const QString &prompt, int typed, int attempt, const std::function<void(bool)> &done);
+    // Types text + '?' (never Enter), returns the help, then empties the line.
+    // done(error, help, cleared): cleared false = the partial command stays typed.
+    void helpQuery(int session, const QString &text, int waitMs,
+                   const std::function<void(const QString &error, const QString &help, bool cleared)> &done);
+    static QString notClearedWarning();
     // Like sendAndWait without sending: the output since mark (taken before
     // FastShell typed something), until it settles.
     void waitSince(int session, const Text &mark, int waitMs,

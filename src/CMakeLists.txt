@@ -23,6 +23,7 @@ add_library(fsbackends STATIC
     pty/UnixPty.h pty/UnixPty.cpp
     net/SshCommon.h net/SshCommon.cpp
     net/SshBackend.h net/SshBackend.cpp
+    net/CliLogin.h net/CliLogin.cpp
     net/SftpClient.h net/SftpClient.cpp
     net/TelnetBackend.h net/TelnetBackend.cpp
     net/SerialBackend.h net/SerialBackend.cpp

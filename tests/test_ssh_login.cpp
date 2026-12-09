@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <mutex>
 #include <string>
@@ -319,4 +320,55 @@ TEST_F(SshLogin, CtrlCCancels) {
     EXPECT_FALSE(run.result.session);
     EXPECT_TRUE(run.result.error.isEmpty());
     EXPECT_EQ(run.prompts, QStringList{QStringLiteral("login as: ")});
+}
+
+// --- second login of the switch CLI (FS S3200 KT-NOS) -------------------------
+
+#include "net/CliLogin.h"
+
+namespace {
+QByteArray feed(CliLogin &cli, const char *text, qint64 ms = 100) {
+    return cli.onOutput(text, qsizetype(std::strlen(text)), ms);
+}
+}  // namespace
+
+TEST(CliLogin, AnswersTheSecondLoginOnce) {
+    CliLogin cli(QStringLiteral("witzn"), QStringLiteral("s3cret"));
+    EXPECT_TRUE(feed(cli, "\r\nWelcome to Layer 3 Managed Switch\r\n").isEmpty());
+    EXPECT_EQ(feed(cli, "Press <Enter> to continue..."), QByteArray("\r"));
+    EXPECT_TRUE(feed(cli, "\r\n").isEmpty());
+    EXPECT_EQ(feed(cli, "\x1b[0mUsername: "), QByteArray("witzn\r"));
+    EXPECT_TRUE(feed(cli, "witzn\r\n").isEmpty());
+    EXPECT_EQ(feed(cli, "Password: "), QByteArray("s3cret\r"));
+    EXPECT_FALSE(cli.active());
+    // Refused: the Username: that comes back is left to the user.
+    EXPECT_TRUE(feed(cli, "\r\n% Authentication failed\r\nUsername: ").isEmpty());
+}
+
+TEST(CliLogin, OnlyRightAfterTheSshLogin) {
+    {  // A password question without our Username: first: not answered.
+        CliLogin cli(QStringLiteral("witzn"), QStringLiteral("s3cret"));
+        EXPECT_TRUE(feed(cli, "Password: ").isEmpty());
+    }
+    {  // Too late.
+        CliLogin cli(QStringLiteral("witzn"), QStringLiteral("s3cret"));
+        EXPECT_TRUE(feed(cli, "Username: ", CliLogin::WindowMs + 1).isEmpty());
+        EXPECT_FALSE(cli.active());
+    }
+    {  // The user typed first: they take over.
+        CliLogin cli(QStringLiteral("witzn"), QStringLiteral("s3cret"));
+        cli.onUserInput();
+        EXPECT_TRUE(feed(cli, "Username: ").isEmpty());
+    }
+    {  // No password (key, or nothing typed): nothing to answer with.
+        CliLogin cli(QStringLiteral("witzn"), QString());
+        EXPECT_TRUE(feed(cli, "Press <Enter> to continue...").isEmpty());
+        EXPECT_TRUE(feed(cli, "Username: ").isEmpty());
+    }
+    {  // A command prompt: a normal device, nothing typed later.
+        CliLogin cli(QStringLiteral("witzn"), QStringLiteral("s3cret"));
+        EXPECT_TRUE(feed(cli, "\r\nSW-01#").isEmpty());
+        EXPECT_FALSE(cli.active());
+        EXPECT_TRUE(feed(cli, "\r\nUsername: ").isEmpty());
+    }
 }

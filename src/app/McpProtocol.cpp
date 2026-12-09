@@ -157,7 +157,8 @@ QJsonArray toolList() {
         tool("run_commands",
              QStringLiteral("Runs commands one after the other (each + Enter) and returns each output, compacted. "
                             "Use it for show commands and whole configuration blocks: one call, one confirmation. "
-                            "Stops at the first device error unless stop_on_error=false. --More-- pages are "
+                            "Stops at the first device error unless stop_on_error=false. A command ending with '?' (\"lldp ?\") "
+                            "shows the context help without Enter, then empties the line. --More-- pages are "
                             "skipped automatically. Never put passwords or secrets in commands."),
              schema({{QStringLiteral("session"), session},
                      {QStringLiteral("commands"), arrayOfStrings(QStringLiteral("Command lines, without Enter."))},
@@ -1094,24 +1095,10 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         if (!m_host->text(session, -1, 1, before) || before.lines.isEmpty()) {
             return done(toolError(QStringLiteral("This session is closed.")));
         }
-        const QString prompt = rtrimmed(before.lines.last());
-        sendAndWait(session, text.toUtf8() + '?', std::max(waitMs, 3000), false,
-                    [this, session, done, prompt, text](const QString &error, const QStringList &lines, bool) {
-                        if (!error.isEmpty()) return done(toolError(error));
-                        QStringList help = lines;
-                        if (help.size() > 1) help.removeLast();  // the prompt with the partial command again
-                        if (!help.isEmpty()) help.removeFirst();  // the typed line
-                        const QString out = formatOutput(help, {});
-                        clearHelpLine(session, prompt, int(text.size()), 0, [this, session, done, out](bool cleared) {
-                            Text t;
-                            if (m_host->text(session, -1, 1, t)) m_seen.insert(session, t.cursorLine + 1);
-                            if (cleared) return done(toolText(out));
-                            done(toolText(out + QStringLiteral(
-                                                    "\n[WARNING: the device did not clear the partial command from its "
-                                                    "line (Ctrl+U and Backspace ignored). It is still typed: clear it "
-                                                    "with send_keys before running anything else.]")));
-                        });
-                    });
+        helpQuery(session, text, waitMs, [done](const QString &error, const QString &out, bool cleared) {
+            if (!error.isEmpty()) return done(toolError(error));
+            done(toolText(cleared ? out : out + QLatin1Char('\n') + notClearedWarning()));
+        });
         return;
     }
 
@@ -1502,6 +1489,21 @@ void Protocol::runCommands(int session, QStringList commands, int index, int wai
         return done(toolText(result));
     }
     const QString command = commands.at(index);
+    // "lldp ?": context help, never followed by Enter (the device types the
+    // command again after its help: Enter would run it). The line is emptied.
+    if (const QString typed = rtrimmed(command); typed.endsWith(QLatin1Char('?'))) {
+        return helpQuery(session, typed.chopped(1), waitMs, [=, this](const QString &error, const QString &out, bool cleared) mutable {
+            if (!error.isEmpty()) return done(toolError(result + error));
+            if (commands.size() > 1) result += QStringLiteral("> ") + command + QLatin1Char('\n');
+            result += out + QLatin1Char('\n');
+            if (!cleared) {
+                result += notClearedWarning();
+                if (index + 1 < commands.size()) result += QStringLiteral("\n[Stopped: %1 command(s) not sent.]").arg(commands.size() - index - 1);
+                return done(toolText(result));
+            }
+            runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
+        });
+    }
     sendAndWait(session, command.toUtf8() + '\r', waitMs, false,
                 [=, this](const QString &error, const QStringList &lines, bool finished) mutable {
                     if (!error.isEmpty()) return done(toolError(result + error));
@@ -1556,6 +1558,31 @@ void Protocol::runCommands(int session, QStringList commands, int index, int wai
                                         if (index + 1 >= commands.size()) result += formatOutput(after, {}) + QLatin1Char('\n');
                                         runCommands(session, commands, index + 1, waitMs, stopOnError, format, result, done);
                                     });
+                    });
+                });
+}
+
+QString Protocol::notClearedWarning() {
+    return QStringLiteral("[WARNING: the device did not clear the partial command from its line (Ctrl+U and Backspace "
+                          "ignored). It is still typed: clear it with send_keys before running anything else.]");
+}
+
+void Protocol::helpQuery(int session, const QString &text, int waitMs,
+                         const std::function<void(const QString &, const QString &, bool)> &done) {
+    Text before;
+    if (!m_host->text(session, -1, 1, before) || before.lines.isEmpty()) return done(QStringLiteral("This session is closed."), {}, false);
+    const QString prompt = rtrimmed(before.lines.last());
+    sendAndWait(session, text.toUtf8() + '?', std::max(waitMs, 3000), false,
+                [this, session, done, prompt, text](const QString &error, const QStringList &lines, bool) {
+                    if (!error.isEmpty()) return done(error, {}, false);
+                    QStringList help = lines;
+                    if (help.size() > 1) help.removeLast();   // the prompt with the partial command again
+                    if (!help.isEmpty()) help.removeFirst();  // the typed line
+                    const QString out = formatOutput(help, {});
+                    clearHelpLine(session, prompt, int(text.size()), 0, [this, session, done, out](bool cleared) {
+                        Text t;
+                        if (m_host->text(session, -1, 1, t)) m_seen.insert(session, t.cursorLine + 1);
+                        done({}, out, cleared);
                     });
                 });
 }

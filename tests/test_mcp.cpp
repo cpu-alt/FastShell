@@ -474,6 +474,34 @@ TEST(Mcp, BatchHelpAndFollow) {
     host.ignoreCtrlU = host.ignoreBackspace = false;
     host.screen.last() = QStringLiteral("Switch>");
 
+    // run_commands with "lldp ?" (C24-SW-01, 09.12): the help, never Enter on the
+    // line the device types again, then the next command on a clean line.
+    host.access = mcp::Access::Full;
+    host.sent.clear();
+    r = call(protocol, QStringLiteral("run_commands"),
+             {{QStringLiteral("session"), 7}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("lldp ?"), QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_FALSE(host.sent.contains("lldp \r"));
+    EXPECT_FALSE(host.sent.contains("lldp ?\r"));
+    EXPECT_TRUE(host.sent.contains("lldp ?\x15"));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("> lldp ?\n  edge   Edge port"))) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("KT-NOS 1.2")));
+    EXPECT_TRUE(host.screen.contains(QStringLiteral("Switch>show version")));
+    // send_line too, and a device that keeps the line typed: stop, say it.
+    host.ignoreCtrlU = host.ignoreBackspace = true;
+    r = call(protocol, QStringLiteral("run_commands"),
+             {{QStringLiteral("session"), 7}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("vlan ?"), QStringLiteral("show version")}}});
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("WARNING: the device did not clear")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Stopped: 1 command(s) not sent")));
+    EXPECT_FALSE(host.sent.contains("vlan \r"));
+    host.ignoreCtrlU = host.ignoreBackspace = false;
+    host.screen.last() = QStringLiteral("Switch>");
+    r = call(protocol, QStringLiteral("send_line"), {{QStringLiteral("session"), 7}, {QStringLiteral("text"), QStringLiteral("?")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.screen.last(), QStringLiteral("Switch>"));
+    EXPECT_FALSE(host.sent.endsWith("\r"));
+    host.access = mcp::Access::Ask;
+
     // A secret in a batch: nothing is sent.
     host.access = mcp::Access::Full;
     const QByteArray before = host.sent;

@@ -148,6 +148,14 @@ aux couleurs du thème (coins arrondis sous Windows 11).
   privée choisie dans la session ou l'utilisateur partagé sert. Mot de passe et
   keyboard-interactive, clés d'hôte dans `known_hosts` : un nouvel équipement est accepté sans question
   et sa clé est retenue, une clé qui change ensuite est refusée. Ctrl+C annule la saisie.
+- **Deuxième login de la CLI** (FS S3200 en KT-NOS) : après le login SSH, certains switches
+  affichent « Press <Enter> to continue », puis redemandent `Username:` et `Password:`. FastShell
+  y répond **une seule fois** avec le compte tapé pour le SSH : Entrée, le nom, puis le mot de passe.
+  Ce mot de passe reste en mémoire le temps de la connexion. Il n'est jamais écrit sur le disque,
+  jamais affiché, jamais transmis à Claude. FastShell ne le fait que dans les 30 premières secondes
+  de la session, seulement si `Username:` précède `Password:`, et s'arrête dès que vous tapez quelque
+  chose ou qu'un prompt de commande apparaît. Si la CLI refuse, FastShell ne réessaie pas : la main
+  est à vous (les FS bloquent le SSH après 5 échecs).
 - Compatibilité avec les vieux équipements (switchs, routeurs) : si le serveur ne propose que des
   algorithmes SHA-1/CBC, la connexion est retentée automatiquement avec eux, comme PuTTY ou
   MobaXterm ; l'info est au survol de l'onglet et dans la barre d'état. L'option « Old devices » de la
@@ -270,8 +278,8 @@ Outils donnés à Claude :
 | `connect` | rejoindre un équipement : réutilise / reconnecte / ouvre, login par le coffre, attend le prompt (voir plus haut) |
 | `list_sessions` | consoles ouvertes, avec leur accès, leur **état** et le prompt actuel |
 | `read_output` | dernières lignes ; `new_only` = seulement ce que Claude n'a pas encore lu |
-| `run_commands` | plusieurs commandes en **un appel et une confirmation**, arrêt à la première erreur |
-| `send_line` | une seule commande |
+| `run_commands` | plusieurs commandes en **un appel et une confirmation**, arrêt à la première erreur. Une commande qui finit par `?` (`lldp ?`) donne l'aide **sans Entrée** puis vide la ligne, comme `help` : l'équipement retape la commande après son aide, et un Entrée l'exécuterait. Si la ligne ne se vide pas, le lot s'arrête |
+| `send_line` | une seule commande (même règle pour `?`) |
 | `help` | tape `commande ?`, renvoie l'aide de l'équipement puis efface la ligne (Ctrl+U) |
 | `send_keys` | touches sans Entrée (Ctrl+C, Tab, flèches…) ; `break` seul = un BREAK série (confirmé) |
 | `wait_for_user` | invite de mot de passe, ou action à faire par vous (brancher un câble, taper une commande) : FastShell montre la console, fait clignoter la barre des tâches, et Claude attend vraiment votre réponse (option `until` : texte à attendre) |
