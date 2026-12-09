@@ -31,6 +31,7 @@ class CloudTunnel;
 namespace vault {
 class Store;
 struct Entry;
+struct Device;
 }
 
 class McpServer;
@@ -144,6 +145,15 @@ private:
     QStringList maskVaultPasswords(const TerminalView *view, QStringList lines) const;
     vault::Store *m_vault = nullptr;
     QHash<const TerminalView *, QSet<QString>> m_vaultTyped;  // pane -> entry ids typed there
+    QHash<const TerminalView *, QString> m_vaultLast;         // pane -> last entry id typed there
+    void loginRefused(int id, const QString &account) override;
+    void loginAccepted(int id, const QString &account) override;
+    QList<mcp::VaultAccount> vaultAccounts() const override;
+    // The device of a pane, as the vault remembers refusals (mcp::deviceKey).
+    QString vaultDevice(const TerminalView *view) const;
+    // The saved sessions, for the vault search.
+    QList<vault::Device> vaultDevices() const;
+    const vault::Entry *vaultEntryNamed(const QString &name) const;
     VaultPanel *m_vaultPanel = nullptr;
     bool sendBreak(int id) override;
     int serialBaud(int id) const override;

@@ -73,6 +73,53 @@ bool wantsEnable(const QStringList &tail) {
     return elevate.match(before).hasMatch();
 }
 
+QList<Device> covered(const Entry &entry, const QList<Device> &devices) {
+    QList<Device> out;
+    for (const Device &d : devices) {
+        if (entry.linkStrength(d.id, d.folder) > 0) out << d;
+    }
+    return out;
+}
+
+search::Item searchItem(const Entry &entry, const QList<Device> &devices) {
+    search::Item item;
+    item.name = entry.name;
+    QStringList folder{entry.user, entry.note};
+    folder << entry.folders;
+    QStringList hosts, os;
+    for (const Device &d : covered(entry, devices)) {
+        folder << d.name;
+        if (!d.host.isEmpty()) hosts << d.host;
+        if (!d.os.isEmpty() && !os.contains(d.os, Qt::CaseInsensitive)) os << d.os;
+    }
+    item.folder = folder.join(QLatin1Char(' '));
+    item.host = hosts.join(QLatin1Char(' '));
+    item.os = os.join(QLatin1Char(' '));
+    return item;
+}
+
+QList<int> find(const QString &query, const QList<Entry> &entries, const QList<Device> &devices) {
+    if (query.trimmed().isEmpty()) {
+        QList<int> all;
+        for (int i = 0; i < int(entries.size()); ++i) all << i;
+        return all;
+    }
+    QList<search::Item> items;
+    items.reserve(entries.size());
+    for (const Entry &e : entries) items << searchItem(e, devices);
+    // Also the user name exactly ("admin" is not an unfinished "administrator" here).
+    QList<int> order = search::rank(query, items);
+    for (int i = 0; i < int(entries.size()); ++i) {
+        if (!order.contains(i) && entries.at(i).user.compare(query.trimmed(), Qt::CaseInsensitive) == 0) order << i;
+    }
+    return order;
+}
+
+QString shortDate(const QString &iso) {
+    const QDateTime when = QDateTime::fromString(iso, Qt::ISODate);
+    return when.isValid() ? when.toString(QStringLiteral("yyyy-MM-dd HH:mm")) : iso;
+}
+
 QByteArray answer(Prompt prompt, const QString &user, const QString &password) {
     switch (prompt) {
     case Prompt::User: return user.isEmpty() ? QByteArray() : user.toUtf8() + '\r';
@@ -97,6 +144,8 @@ void Store::upsert(Entry entry) {
     if (entry.id.isEmpty()) entry.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     for (Entry &e : m_entries) {
         if (e.id == entry.id) {
+            // A new password: the devices that refused the old one may accept it.
+            if (e.protectedPassword != entry.protectedPassword || e.protectedEnable != entry.protectedEnable) entry.refused.clear();
             e = std::move(entry);
             save();
             Q_EMIT changed();
@@ -165,6 +214,34 @@ void Store::renameFolder(const QString &from, const QString &to) {
     }
 }
 
+void Store::markRefused(const QString &id, const QString &device, const QDateTime &when) {
+    for (Entry &e : m_entries) {
+        if (e.id != id || device.isEmpty()) continue;
+        e.refused.insert(device, when.toString(Qt::ISODate));
+        save();
+        Q_EMIT changed();
+        return;
+    }
+}
+
+void Store::clearRefused(const QString &id, const QString &device) {
+    for (Entry &e : m_entries) {
+        if (e.id != id) continue;
+        const bool had = device.isEmpty() ? !e.refused.isEmpty() : e.refused.remove(device) > 0;
+        if (device.isEmpty()) e.refused.clear();
+        if (had) {
+            save();
+            Q_EMIT changed();
+        }
+        return;
+    }
+}
+
+QString Store::refusedOn(const QString &id, const QString &device) const {
+    const Entry *e = find(id);
+    return e && !device.isEmpty() ? e->refused.value(device) : QString();
+}
+
 QString Store::filePath() const {
     return SessionStore::dataDirectory() + QStringLiteral("/vault.json");
 }
@@ -186,6 +263,8 @@ void Store::load() {
             for (const QJsonValue &f : o.value(QStringLiteral("folders")).toArray()) e.folders << f.toString();
             for (const QJsonValue &id : o.value(QStringLiteral("sessions")).toArray()) e.sessions << id.toString();
             e.claude = o.value(QStringLiteral("claude")).toBool();
+            const QJsonObject refused = o.value(QStringLiteral("refused")).toObject();
+            for (auto it = refused.begin(); it != refused.end(); ++it) e.refused.insert(it.key(), it.value().toString());
             if (e.id.isEmpty()) e.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
             m_entries.append(std::move(e));
         }
@@ -203,6 +282,11 @@ bool Store::save() const {
         if (!e.folders.isEmpty()) o.insert(QStringLiteral("folders"), QJsonArray::fromStringList(e.folders));
         if (!e.sessions.isEmpty()) o.insert(QStringLiteral("sessions"), QJsonArray::fromStringList(e.sessions));
         if (e.claude) o.insert(QStringLiteral("claude"), true);
+        if (!e.refused.isEmpty()) {
+            QJsonObject refused;
+            for (auto it = e.refused.cbegin(); it != e.refused.cend(); ++it) refused.insert(it.key(), it.value());
+            o.insert(QStringLiteral("refused"), refused);
+        }
         list.append(o);
     }
     const QJsonObject root{{QStringLiteral("version"), 1}, {QStringLiteral("entries"), list}};

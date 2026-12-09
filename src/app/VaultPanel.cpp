@@ -94,7 +94,10 @@ private:
 VaultPanel::VaultPanel(vault::Store *store, SessionStore *sessions, QWidget *parent)
     : QWidget(parent), m_store(store), m_sessions(sessions) {
     m_filter = new QLineEdit(this);
-    m_filter->setPlaceholderText(tr("Filter"));
+    m_filter->setPlaceholderText(tr("Search: name, user, folder, device, system"));
+    m_filter->setToolTip(tr("Words in any order: account name, user, linked folders, and the devices it covers "
+                            "(names, addresses such as 10.1.4., systems such as cisco or fs). Enter logs in with the "
+                            "first account found."));
     m_filter->setClearButtonEnabled(true);
     auto *add = new QToolButton(this);
     add->setText(QStringLiteral("+"));
@@ -126,6 +129,10 @@ VaultPanel::VaultPanel(vault::Store *store, SessionStore *sessions, QWidget *par
 
     connect(add, &QToolButton::clicked, this, &VaultPanel::addEntry);
     connect(m_filter, &QLineEdit::textChanged, this, &VaultPanel::refresh);
+    connect(m_filter, &QLineEdit::returnPressed, this, [this] {
+        QListWidgetItem *item = m_list->currentItem() ? m_list->currentItem() : m_list->item(0);
+        if (item && !item->data(IdRole).toString().isEmpty()) Q_EMIT loginRequested(item->data(IdRole).toString());
+    });
     connect(m_store, &vault::Store::changed, this, &VaultPanel::refresh);
     connect(m_sessions, &SessionStore::changed, this, &VaultPanel::refresh);
     connect(style::notifier(), &style::Notifier::changed, this, &VaultPanel::refresh);  // icon colours
@@ -150,6 +157,10 @@ VaultPanel::VaultPanel(vault::Store *store, SessionStore *sessions, QWidget *par
             });
             menu.addSeparator();
             menu.addAction(tr("Edit..."), this, [this, id] { editEntry(id); });
+            if (const vault::Entry *e = m_store->find(id); e && !e->refused.isEmpty()) {
+                menu.addAction(tr("Forget the refusals (%1 device(s))").arg(e->refused.size()), this,
+                               [this, id] { m_store->clearRefused(id); });
+            }
             menu.addAction(tr("Delete"), this, [this, id] {
                 const vault::Entry *e = m_store->find(id);
                 if (e && QMessageBox::question(this, tr("Delete account"), tr("Delete \"%1\" from the vault?").arg(e->name))
@@ -180,6 +191,15 @@ QString VaultPanel::linksText(const vault::Entry &e) const {
     }
     QString text = used.isEmpty() ? tr("Not linked to any session") : tr("Used for: %1").arg(used.join(QStringLiteral(", ")));
     if (e.claude) text += QLatin1Char('\n') + tr("Claude may log in with this account");
+    if (!e.refused.isEmpty()) {
+        QStringList refused;
+        for (auto it = e.refused.cbegin(); it != e.refused.cend(); ++it) {
+            refused << QStringLiteral("%1 (%2)").arg(it.key(), vault::shortDate(it.value()));
+        }
+        text += QLatin1Char('\n') + tr("Refused by: %1. FastShell does not type it there again by itself; a new password "
+                                       "or a successful login clears it (right-click > Forget the refusals).")
+                                        .arg(refused.join(QStringLiteral(", ")));
+    }
     if (!e.note.isEmpty()) text += QLatin1Char('\n') + e.note;
     return text;
 }
@@ -188,20 +208,28 @@ void VaultPanel::refresh() {
     const QString filter = m_filter->text().trimmed();
     const QString selected = m_list->currentItem() ? m_list->currentItem()->data(IdRole).toString() : QString();
     m_list->clear();
-    // Accounts of the current session first (direct link, then folder).
-    QList<const vault::Entry *> order;
-    for (const vault::Entry &e : m_store->entries()) order << &e;
-    std::stable_sort(order.begin(), order.end(), [this](const vault::Entry *a, const vault::Entry *b) {
-        return a->linkStrength(m_currentSession, m_currentFolder) > b->linkStrength(m_currentSession, m_currentFolder);
-    });
-    const QIcon key = style::icon(style::Glyph::Vault);
-    for (const vault::Entry *e : order) {
-        if (!filter.isEmpty() && !e->name.contains(filter, Qt::CaseInsensitive)
-            && !e->user.contains(filter, Qt::CaseInsensitive)) {
-            continue;
+    // Without a search: accounts of the current session first (direct link, then
+    // folder). With one: the best matches first (name, user, folders, devices).
+    const QList<vault::Entry> &entries = m_store->entries();
+    QList<vault::Device> devices;
+    if (!filter.isEmpty()) {
+        for (const SessionInfo &s : m_sessions->sessions()) {
+            devices.append({s.id, s.name, s.folder, s.type == SessionInfo::Type::Serial ? s.serialPort : s.host, s.os});
         }
+    }
+    QList<const vault::Entry *> order;
+    for (int i : vault::find(filter, entries, devices)) order << &entries.at(i);
+    if (filter.isEmpty()) {
+        std::stable_sort(order.begin(), order.end(), [this](const vault::Entry *a, const vault::Entry *b) {
+            return a->linkStrength(m_currentSession, m_currentFolder) > b->linkStrength(m_currentSession, m_currentFolder);
+        });
+    }
+    const QIcon key = style::icon(style::Glyph::Vault);
+    m_list->setUpdatesEnabled(false);
+    for (const vault::Entry *e : order) {
         QString label = e->user.isEmpty() ? e->name : QStringLiteral("%1  (%2)").arg(e->name, e->user);
         if (e->claude) label += QStringLiteral("  ") + tr("[Claude]");
+        if (!e->refused.isEmpty()) label += QStringLiteral("  ") + tr("[refused: %1]").arg(e->refused.size());
         auto *item = new QListWidgetItem(key, label, m_list);
         item->setData(IdRole, e->id);
         item->setToolTip(linksText(*e));
@@ -212,6 +240,7 @@ void VaultPanel::refresh() {
         }
         if (e->id == selected) m_list->setCurrentItem(item);
     }
+    m_list->setUpdatesEnabled(true);
     m_stack->setCurrentWidget(m_store->entries().isEmpty() ? m_empty : static_cast<QWidget *>(m_list));
     m_empty->update();
 }

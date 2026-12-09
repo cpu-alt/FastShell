@@ -5,6 +5,8 @@
 // the password rules are in McpProtocol (tested).
 #include "app/MainWindow.h"
 
+#include <algorithm>
+
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -87,6 +89,14 @@ quint16 claudePort() {
 
 void MainWindow::createClaude() {
     m_mcp = new McpServer(this, this);
+    // Failed logins on one device before FastShell stops (FS switches block SSH
+    // 5 minutes after 5): claude/maxLoginFailures, claude/loginFailureMinutes.
+    {
+        QSettings settings;
+        m_mcp->protocol().maxLoginFailures = std::clamp(settings.value(QStringLiteral("claude/maxLoginFailures"), 3).toInt(), 1, 20);
+        m_mcp->protocol().loginFailureWindowMs =
+            qint64(std::clamp(settings.value(QStringLiteral("claude/loginFailureMinutes"), 15).toInt(), 1, 24 * 60)) * 60 * 1000;
+    }
 
     QMenu *menu = new QMenu(tr("&Claude"), this);
     const QList<QAction *> menus = menuBar()->actions();
@@ -333,8 +343,10 @@ QList<mcp::SessionInfo> MainWindow::sessions() const {
         const SessionInfo &info = m_sessions.value(v);
         if (!info.id.isEmpty()) s.saved = info.name;
         s.target = info.type == SessionInfo::Type::Serial ? info.serialPort : info.host;
-        if (const vault::Entry *e = vaultEntryFor(v, true)) s.vault = e->name;
-        else if (const vault::Entry *any = vaultEntryFor(v, false)) s.vaultLinked = any->name;
+        if (const vault::Entry *e = vaultEntryFor(v, true)) {
+            s.vault = e->name;
+            if (const QString when = m_vault->refusedOn(e->id, vaultDevice(v)); !when.isEmpty()) s.vaultRefused = vault::shortDate(when);
+        } else if (const vault::Entry *any = vaultEntryFor(v, false)) s.vaultLinked = any->name;
         s.vaultAny = m_vault && !m_vault->entries().isEmpty();
         if (auto *serial = qobject_cast<SerialBackend *>(v->backend())) {
             s.detail = serial->options().port + QLatin1Char(' ') + serial->options().summary();

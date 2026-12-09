@@ -231,6 +231,24 @@ l'app Claude du PC, Claude sur claude.ai.
   autorisé pour Claude, FastShell répond lui-même à l'invite de mot de passe (le mot de passe
   *enable* du compte s'il en a un, sinon celui du login) et le lot continue. Sinon le lot s'arrête
   à l'invite, avec la prochaine étape.
+- **Login refusé** : après avoir tapé un compte du coffre, FastShell attend la réponse de
+  l'équipement (jusqu'à 25 s : un RADIUS peut être lent). Un refus se reconnaît à « Access
+  denied », « % Authentication failed », « % Login invalid », « Login incorrect »…, à une nouvelle
+  invite `login as:` / `User Name:` / `Password:`, ou à la connexion qui se ferme. Alors :
+  - Claude reçoit `state=login_refused` avec le compte essayé et la consigne de **ne pas
+    réessayer** : vous demander de vous connecter (`wait_for_user`) ou de choisir un autre compte ;
+  - le refus est **retenu par appareil** dans le coffre (« refusé sur 10.1.4.42 le … ») : `connect`,
+    `connect names=[…]`, `run_on_sessions` et `vault_login` ne retapent plus ce compte sur cet
+    appareil, même après une reconnexion ou un redémarrage de FastShell. `list_sessions` affiche
+    `state=login_refused` et `vault_refused="<date>"` ;
+  - le refus s'efface quand le compte réussit sur cet appareil, quand vous changez son mot de
+    passe, quand vous le choisissez vous-même dans la fenêtre *Claude wants to log in*, ou par
+    clic droit → *Forget the refusals* dans le panneau Vault.
+- **Trop d'échecs** : FastShell compte les logins refusés par appareil. Au 3ᵉ en 15 minutes il
+  s'arrête (`state=login_blocked`) : plus de login par le coffre ni de reconnexion sur cet appareil
+  tant que la fenêtre n'est pas passée (les switches FS bloquent le SSH 5 minutes après 5 échecs).
+  Réglable dans le `.ini` / le registre : `claude/maxLoginFailures` (3) et
+  `claude/loginFailureMinutes` (15). `list_sessions` montre `failed_logins=N/3`.
 
 Outils donnés à Claude :
 
@@ -252,7 +270,8 @@ Outils donnés à Claude :
 | `open_session` | ouvrir une session enregistrée dans un nouvel onglet, sans attendre le login (préférer `connect`) |
 | `open_sessions` | ouvrir plusieurs sessions d'un coup (une seule confirmation), côte à côte dans un onglet (préférer `connect names=[…]`) |
 | `run_on_sessions` | les mêmes commandes sur plusieurs terminaux **en parallèle**, résultats groupés par terminal (comparer, appliquer partout) ; une seule confirmation pour les panneaux *Ask* ; aussi sur un dossier ou une recherche (`folder`, `search`, `names`) : connecte d'abord |
-| `vault_login` | à une invite de login ou de mot de passe (aussi après `enable` / `su` / `sudo`) : FastShell tape le compte autorisé pour ce panneau ; sinon il **vous demande lequel** dans une petite fenêtre (voir Coffre). Claude ne voit jamais rien |
+| `vault_login` | à une invite de login ou de mot de passe (aussi après `enable` / `su` / `sudo`) : FastShell tape le compte autorisé pour ce panneau ; sinon il **vous demande lequel** dans une petite fenêtre (voir Coffre). Claude ne voit jamais rien. Attend la réponse : connecté, ou `state=login_refused` (jamais retenté) ; accepte aussi des mots qui trouvent le compte |
+| `vault_accounts` | chercher un compte du coffre (nom, utilisateur, dossier, appareil, adresse, système) : nom, utilisateur, où il sert, autorisé pour Claude ou non, appareils qui l'ont refusé. Jamais de mot de passe |
 | `notes` | carnet de Claude, gardé d'une conversation à l'autre : rôles des équipements, topologie, particularités, changements. Lisible et modifiable dans **Claude → Claude's notes…** |
 
 Claude suit une méthode : lire ses notes et l'état des équipements, comparer, proposer un plan
@@ -348,6 +367,15 @@ Les mots de passe sont chiffrés par Windows (DPAPI), comme ceux des sessions.
   admin:`, il ne tape pas le mot de passe d'un compte dont l'utilisateur est différent.
 - Un mot de passe tapé depuis le coffre est remplacé par `********` dans tout ce que Claude lit de
   ce terminal, même si l'équipement le réaffiche.
+- **Recherche** : le champ en haut du panneau (et celui de la fenêtre *Claude wants to log in*)
+  cherche par mots dans n'importe quel ordre : nom du compte, utilisateur, dossiers liés, et les
+  **appareils** qu'il couvre (nom de session, adresse ou préfixe `10.1.4.`, sous-réseau, système
+  `fs`, `cisco`…). Ex. `fs a42`, `radius`, `10.0.2.1`. Entrée tape le premier compte trouvé ;
+  dans la fenêtre, ↑/↓ choisissent et un double-clic valide. Claude cherche de la même façon avec
+  `vault_accounts`.
+- **Comptes refusés** : un compte refusé par un appareil porte la mention *[refused: N]* (infobulle :
+  lesquels et quand) et, dans la fenêtre de choix, *[refused here on …]*. Voir « Login refusé »
+  dans la partie Claude.
 
 ## Serveur de fichiers (TFTP / HTTP)
 

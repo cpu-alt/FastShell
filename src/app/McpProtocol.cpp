@@ -180,7 +180,7 @@ QJsonArray toolList() {
                     {QStringLiteral("session"), QStringLiteral("text")})),
         tool("help",
              QStringLiteral("Context help of the device: types the text followed by '?', returns the help, then "
-                            "clears the line (Ctrl+U). Example: text='spanning-tree ' lists the keywords after "
+                            "clears the line (Ctrl+U, Backspaces if ignored; a WARNING says when it stays typed). Example: text='spanning-tree ' lists the keywords after "
                             "spanning-tree. Use it to learn an unknown CLI syntax before configuring."),
              schema({{QStringLiteral("session"), session},
                      {QStringLiteral("text"), prop("string", QStringLiteral("Partial command; '' for the commands of the current mode."))}},
@@ -198,10 +198,23 @@ QJsonArray toolList() {
                             "it from the user's own vault, set up by the user for this. FastShell types the account; "
                             "Claude never sees or handles the password. With the account the user allowed for this "
                             "device (vault=\"name\" in list_sessions) it is typed at once; otherwise FastShell shows "
-                            "the user a window to pick the account (and remember it). Returns the new state."),
+                            "the user a window to pick the account (and remember it). Waits for the device's answer "
+                            "and returns it: logged in, or state=login_refused (the device refused the account: "
+                            "FastShell remembers it and never types it again there by itself; ask the user). "
+                            "FastShell stops after a few failed logins on one device (FS switches block SSH "
+                            "after 5)."),
              schema({{QStringLiteral("session"), session},
-                     {QStringLiteral("account"), prop("string", QStringLiteral("Optional vault account name to suggest to the user."))}},
+                     {QStringLiteral("account"), prop("string", QStringLiteral("Optional vault account to suggest to the user: "
+                                                                               "its name or words that find it (see vault_accounts)."))}},
                     {QStringLiteral("session")})),
+        tool("vault_accounts",
+             QStringLiteral("Finds accounts in the user's vault (never a password): name, user, where each is used, "
+                            "whether Claude may log in with it, and the devices that refused it. Words in any order "
+                            "search the name, user, folders and the devices an account covers (names, addresses, "
+                            "systems such as cisco or fs)."),
+             schema({{QStringLiteral("filter"), prop("string", QStringLiteral("Words, e.g. \"fs a42\", \"radius\", \"10.1.4.\"; empty = all."))},
+                     {QStringLiteral("limit"), prop("integer", QStringLiteral("Default 20."))}},
+                    {})),
         tool("wait_for_user",
              QStringLiteral("When the device asks for a password (or the user must type or do something: plug a "
                             "cable, press a button): shows the message in FastShell and waits until the user has "
@@ -358,7 +371,9 @@ const QString &instructions() {
         "pager, disconnected), followed by the next step to take: follow it instead of polling. "
         "Passwords are never shown and never typed by Claude: write the exact commands with <placeholders> for "
         "the user. At a login or password prompt, call vault_login (FastShell types the account from the user's "
-        "vault, or asks the user which one), or wait_for_user when the user types it. A disconnected pane: connect "
+        "vault, or asks the user which one), or wait_for_user when the user types it. state=login_refused: the "
+        "device refused the vault account; FastShell will not type it again there, so never retry it: ask the "
+        "user to log in or to choose another account (vault_accounts finds one). A disconnected pane: connect "
         "session=<id>. To send a file (firmware) from the "
         "PC to a device, use file_server. Serial consoles: when the output is GARBLED, call serial action=detect "
         "(9600 for Cisco IOS, 115200 for Catalyst 1200/1300); to wait for a boot or a reload, use wait_for "
@@ -410,6 +425,11 @@ QString folderLabel(const QString &folder) {
     return folder.isEmpty() ? QStringLiteral("(no folder)") : folder;
 }
 
+QString rtrimmed(QString s) {
+    while (!s.isEmpty() && s.back().isSpace()) s.chop(1);
+    return s;
+}
+
 }  // namespace
 
 QString accessName(Access access) {
@@ -443,11 +463,41 @@ bool isElevationCommand(const QString &command) {
 
 bool isLoginRefused(const QString &line) {
     static const QRegularExpression re(
-        QStringLiteral(R"(access denied|permission denied|authentication fail|login incorrect|login invalid|)"
-                       R"(%\s*bad (password|secret)|(incorrect|wrong|invalid) password|sorry, try again|)"
-                       R"(too many authentication failures|password incorrect)"),
+        QStringLiteral(R"(access denied|permission denied|authentication fail|authorization fail|login incorrect|)"
+                       R"(login invalid|login fail|%\s*bad (password|secret)|(incorrect|wrong|invalid) password|)"
+                       R"(sorry, try again|too many authentication failures|password incorrect|)"
+                       R"((invalid|incorrect|wrong|bad) (user ?name|username|login|credentials)|)"
+                       R"((user ?name|username) or password (is )?(incorrect|wrong|invalid|error)|)"
+                       R"(radius (server )?(reject|refused))"),
         QRegularExpression::CaseInsensitiveOption);
     return re.match(line).hasMatch();
+}
+
+LoginResult loginResult(const QStringList &since, bool running) {
+    if (since.isEmpty()) return running ? LoginResult::Pending : LoginResult::Refused;
+    const QString last = since.last().trimmed();
+    // A command prompt last: logged in (a banner may say "access" or "denied").
+    if (isCommandPrompt(last) && !isUserPrompt(last)) return LoginResult::Accepted;
+    bool password = false;  // a password prompt was answered
+    for (qsizetype i = 0; i < since.size(); ++i) {
+        const QString l = since.at(i).trimmed();
+        if (isLoginRefused(l)) return LoginResult::Refused;
+        if (isPasswordPrompt(l)) {
+            if (password) return LoginResult::Refused;  // asked again
+            password = true;
+        } else if (isUserPrompt(l) && i > 0 && password) {
+            return LoginResult::Refused;  // back to "Username:" / "login as:"
+        }
+    }
+    // The connection closed during the login: counted as a refusal (FS and
+    // Cisco close it after too many failures).
+    return running ? LoginResult::Pending : LoginResult::Refused;
+}
+
+QString deviceKey(const QString &target, const QString &saved, int id) {
+    if (!target.trimmed().isEmpty()) return target.trimmed().toLower();
+    if (!saved.trimmed().isEmpty()) return QStringLiteral("saved:") + saved.trimmed().toLower();
+    return QStringLiteral("pane:%1").arg(id);
 }
 
 QString stateName(State state) {
@@ -684,12 +734,19 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
             QString prompt;
             if (m_host->text(s.id, -1, 4, t) && !t.lines.isEmpty()) prompt = maskSecrets(t.lines.last()).trimmed();
             const Status st = terminalStatus(t.lines, s.running);
+            const bool refusedHere = (st.state == State::Login || st.state == State::Password) &&
+                                     refusedNow(s, st);
             QString line = QStringLiteral("%1 %2 \"%3\" access=%4 state=%5")
                                .arg(s.id)
-                               .arg(s.kind, s.title, accessName(s.access), stateName(st.state));
+                               .arg(s.kind, s.title, accessName(s.access),
+                                    refusedHere ? QStringLiteral("login_refused") : stateName(st.state));
             if (!st.mode.isEmpty()) line += QLatin1Char('/') + st.mode;
             if (!prompt.isEmpty() && s.running) line += QStringLiteral(" prompt=\"%1\"").arg(prompt.left(80));
             if (!s.vault.isEmpty()) line += QStringLiteral(" vault=\"%1\"").arg(s.vault);
+            if (!s.vaultRefused.isEmpty()) line += QStringLiteral(" vault_refused=\"%1\"").arg(s.vaultRefused);
+            if (const int failed = recentFailures(deviceKey(s.target, s.saved, s.id)); failed > 0) {
+                line += QStringLiteral(" failed_logins=%1/%2").arg(failed).arg(maxLoginFailures);
+            }
             if (!s.detail.isEmpty()) line += QStringLiteral(" line=\"%1\"").arg(s.detail);
             if (s.kind == QLatin1String("serial") && serialtools::looksGarbled(prompt)) line += QStringLiteral(" GARBLED");
             out << line;
@@ -748,6 +805,10 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     }
     if (name == QLatin1String("notes")) {
         notesTool(args, done);
+        return;
+    }
+    if (name == QLatin1String("vault_accounts")) {
+        done(vaultAccountsTool(args));
         return;
     }
     if (name == QLatin1String("file_server")) {
@@ -836,20 +897,38 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
             return done(toolError(QStringLiteral("No login or password prompt in this terminal (state=%1, prompt \"%2\").")
                                       .arg(stateName(st.state), st.prompt.left(80))));
         }
-        const QString account = args.value(QStringLiteral("account")).toString().trimmed().left(100);
+        const QString device = deviceKey(info->target, info->saved, session);
+        if (const QString why = loginBlocked(device); !why.isEmpty()) {
+            m_host->attention(session, QStringLiteral("log in to this device yourself (FastShell stopped after failed logins)"));
+            return done(toolError(QStringLiteral("state=login_blocked ") + why));
+        }
+        QString error;
+        const QString account = resolveAccount(args.value(QStringLiteral("account")).toString().trimmed().left(100), &error);
+        if (!error.isEmpty()) return done(toolError(error));
         // With the allowed account of this pane, FastShell types it at once (after
         // the confirmation of an "ask" pane); otherwise the user picks one in a window.
         const bool direct = !info->vault.isEmpty() && (account.isEmpty() || account.compare(info->vault, Qt::CaseInsensitive) == 0);
+        // The device refused this account (now, or remembered from before): never typed
+        // again by itself. The user logs in, or picks another account.
+        if (direct && refusedNow(*info, st)) {
+            m_host->attention(session, QStringLiteral("log in to this device: the vault account \"%1\" was refused").arg(info->vault));
+            return done(toolError(QStringLiteral("state=login_refused ") + refusedText(*info, info->vault)));
+        }
         auto go = [this, session, account, done](bool ok) {
             if (!ok) return done(toolError(QStringLiteral("The user refused.")));
             Text mark;
             m_host->text(session, -1, 1, mark);
-            m_host->vaultLogin(session, account, [this, session, mark, done](const QString &message, bool error) {
+            m_host->vaultLogin(session, account, [this, session, account, mark, done](const QString &message, bool error) {
                 if (error) return done(toolError(message));
-                // Show where the login went: the next prompt, or a refusal.
-                waitSince(session, mark, 15000, [this, session, message, done](const QString &e, const QStringList &lines, bool) {
-                    if (!e.isEmpty()) return done(toolError(message + QLatin1Char('\n') + e));
-                    QString out = message + QLatin1Char('\n') + formatOutput(lines.mid(std::max<qsizetype>(0, lines.size() - 6)), {});
+                watchLogin(session, mark.cursorLine, account);
+                // Show where the login went: the prompt, or a refusal.
+                awaitLogin(session, loginAnswerMs, [this, session, message, mark, done](LoginResult result) {
+                    Text t;
+                    m_host->text(session, mark.cursorLine, 40, t);
+                    QString out = message + QLatin1Char('\n') + formatOutput(t.lines.mid(std::max<qsizetype>(0, t.lines.size() - 6)), {});
+                    if (result == LoginResult::Refused) {
+                        return done(toolError(out + QStringLiteral("\nstate=login_refused ") + refusedText(sessionInfo(session), QString())));
+                    }
                     if (const QString note = stateNote(session); !note.isEmpty()) out += QLatin1Char('\n') + note;
                     done(toolText(out));
                 });
@@ -928,16 +1007,27 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
         if (const QString e = checkLine(text); !e.isEmpty()) return done(toolError(e));
         if (password) return done(toolError(passwordError));
         // Harmless (no Enter): not confirmed in "ask" mode.
+        Text before;
+        if (!m_host->text(session, -1, 1, before) || before.lines.isEmpty()) {
+            return done(toolError(QStringLiteral("This session is closed.")));
+        }
+        const QString prompt = rtrimmed(before.lines.last());
         sendAndWait(session, text.toUtf8() + '?', std::max(waitMs, 3000), false,
-                    [this, session, done](const QString &error, const QStringList &lines, bool) {
+                    [this, session, done, prompt, text](const QString &error, const QStringList &lines, bool) {
                         if (!error.isEmpty()) return done(toolError(error));
                         QStringList help = lines;
                         if (help.size() > 1) help.removeLast();  // the prompt with the partial command again
                         if (!help.isEmpty()) help.removeFirst();  // the typed line
-                        m_host->send(session, QByteArrayLiteral("\x15"));  // Ctrl+U: clear the line
-                        Text t;
-                        if (m_host->text(session, -1, 1, t)) m_seen.insert(session, t.cursorLine + 1);
-                        done(toolText(formatOutput(help, {})));
+                        const QString out = formatOutput(help, {});
+                        clearHelpLine(session, prompt, int(text.size()), 0, [this, session, done, out](bool cleared) {
+                            Text t;
+                            if (m_host->text(session, -1, 1, t)) m_seen.insert(session, t.cursorLine + 1);
+                            if (cleared) return done(toolText(out));
+                            done(toolText(out + QStringLiteral(
+                                                    "\n[WARNING: the device did not clear the partial command from its "
+                                                    "line (Ctrl+U and Backspace ignored). It is still typed: clear it "
+                                                    "with send_keys before running anything else.]")));
+                        });
                     });
         return;
     }
@@ -1387,6 +1477,28 @@ void Protocol::runCommands(int session, QStringList commands, int index, int wai
                 });
 }
 
+void Protocol::clearHelpLine(int session, const QString &prompt, int typed, int attempt,
+                             const std::function<void(bool)> &done) {
+    Text t;
+    if (!m_host->text(session, -1, 1, t) || t.lines.isEmpty()) return done(false);
+    const QString line = rtrimmed(t.lines.last());
+    if (line == prompt) return done(true);
+    // Ctrl+U first; some devices (FS FSOS 2.2) ignore it: then as many
+    // Backspaces (BS, then DEL) as characters left after the prompt.
+    if (attempt > 2) return done(false);
+    // Trailing spaces are not seen on the screen: at least the typed length
+    // (extra Backspaces at the prompt do nothing).
+    int left = line.startsWith(prompt) ? int(line.size() - prompt.size()) : typed;
+    left = std::clamp(std::max(left, typed), 1, 512);
+    QByteArray keys;
+    if (attempt == 0) keys = QByteArrayLiteral("\x15");
+    else keys.fill(attempt == 1 ? '\x08' : '\x7f', left);
+    sendAndWait(session, keys, 1000, false, [this, session, prompt, typed, attempt, done](const QString &error, const QStringList &, bool) {
+        if (!error.isEmpty()) return done(false);
+        clearHelpLine(session, prompt, typed, attempt + 1, done);
+    });
+}
+
 void Protocol::sendAndWait(int session, const QByteArray &data, int waitMs, bool untilPromptGone,
                            const std::function<void(const QString &, const QStringList &, bool)> &done) {
     Text before;
@@ -1498,15 +1610,23 @@ Status Protocol::status(int session) const {
 QString Protocol::nextStep(const SessionInfo &info, const Status &st) const {
     switch (st.state) {
     case State::Disconnected:
+        if (const QString why = loginBlocked(deviceKey(info.target, info.saved, info.id)); !why.isEmpty()) {
+            return QStringLiteral("Session %1 is disconnected. state=login_blocked %2").arg(info.id).arg(why);
+        }
         return QStringLiteral("Session %1 is disconnected: call connect session=%1 to reconnect it in the same tab.").arg(info.id);
     case State::Login:
     case State::Password: {
-        QString text = st.refused ? QStringLiteral("The last login was refused. ") : QString();
-        if (!info.vault.isEmpty() && !st.refused) {
+        if (const QString why = loginBlocked(deviceKey(info.target, info.saved, info.id)); !why.isEmpty()) {
+            return QStringLiteral("state=login_blocked ") + why;
+        }
+        if (!info.vault.isEmpty() && refusedNow(info, st)) {
+            return QStringLiteral("state=login_refused ") + refusedText(info, info.vault);
+        }
+        QString text = st.refused ? QStringLiteral("The last login was refused (state=login_refused): do not retry the same "
+                                                   "account. ")
+                                  : QString();
+        if (!info.vault.isEmpty()) {
             text += QStringLiteral("Call vault_login: FastShell types the vault account \"%1\" (Claude never sees it).").arg(info.vault);
-        } else if (!info.vault.isEmpty()) {
-            text += QStringLiteral("The vault account \"%1\" may be out of date: call wait_for_user so that the user logs in, "
-                                   "and suggest updating it in FastShell's Vault.").arg(info.vault);
         } else if (!info.vaultLinked.isEmpty() || info.vaultAny) {
             text += QStringLiteral("Call vault_login: FastShell asks the user which vault account to type (Claude never "
                                    "sees it). Or wait_for_user if the user types it.");
@@ -1530,10 +1650,10 @@ QString Protocol::nextStep(const SessionInfo &info, const Status &st) const {
 QString Protocol::stateNote(int session) const {
     const Status st = status(session);
     if (st.state == State::Ready || st.state == State::Busy) return {};
-    for (const SessionInfo &s : m_host->sessions()) {
-        if (s.id == session) return QStringLiteral("[state: %1] %2").arg(stateName(st.state), nextStep(s, st));
-    }
-    return {};
+    const SessionInfo s = sessionInfo(session);
+    if (s.id != session) return {};
+    const bool refused = (st.state == State::Login || st.state == State::Password) && refusedNow(s, st);
+    return QStringLiteral("[state: %1] %2").arg(refused ? QStringLiteral("login_refused") : stateName(st.state), nextStep(s, st));
 }
 
 struct Protocol::LoginWait {
@@ -1546,9 +1666,9 @@ struct Protocol::LoginWait {
     std::uint64_t revision = 0;
     QString vaultTyped;  // the vault account FastShell typed, if any
     qint64 vaultAt = 0;
+    SessionInfo info;    // read again only at a login prompt (sessions() is not free)
     std::function<void(const QString &, bool)> done;
 };
-
 
 void Protocol::settleLogin(int session, bool login, int timeoutMs, const std::function<void(const QString &, bool)> &done) {
     auto w = std::make_shared<LoginWait>();
@@ -1557,9 +1677,8 @@ void Protocol::settleLogin(int session, bool login, int timeoutMs, const std::fu
     w->started = w->lastChange = QDateTime::currentMSecsSinceEpoch();
     w->deadline = w->started + timeoutMs;
     w->done = done;
-    for (const SessionInfo &s : m_host->sessions()) {
-        if (s.id == session) w->wake = s.kind == QLatin1String("serial") || s.kind == QLatin1String("telnet");
-    }
+    w->info = sessionInfo(session);
+    w->wake = w->info.kind == QLatin1String("serial") || w->info.kind == QLatin1String("telnet");
     loginPoll(w);
 }
 
@@ -1574,16 +1693,26 @@ void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
     const qint64 quiet = now - w->lastChange;
     const bool running = m_host->isRunning(w->session);
     const Status st = terminalStatus(t.lines, running);
-    SessionInfo info;
-    for (const SessionInfo &s : m_host->sessions()) {
-        if (s.id == w->session) info = s;
-    }
+    // The answer to the vault account FastShell typed.
+    const LoginResult answer = w->vaultTyped.isEmpty() ? LoginResult::Pending : checkLogin(w->session);
     auto finish = [&](bool ok) {
         Text out;
         m_host->text(w->session, -1, 4, out);
         m_seen.insert(w->session, out.cursorLine);
-        QString text = QStringLiteral("%1: %2").arg(stateName(st.state), st.prompt.isEmpty() ? QStringLiteral("(nothing yet)") : st.prompt);
-        if (!w->vaultTyped.isEmpty()) text += QStringLiteral(" [logged in with the vault account \"%1\"]").arg(w->vaultTyped);
+        const SessionInfo info = sessionInfo(w->session);
+        if (answer == LoginResult::Refused) {
+            QStringList context = out.lines;
+            if (running && !context.isEmpty()) context.removeLast();
+            QString text = QStringLiteral("login_refused: %1").arg(st.prompt.isEmpty() ? stateName(st.state) : st.prompt);
+            if (const QString before = formatOutput(context, {}).trimmed(); !before.isEmpty()) text += QLatin1Char('\n') + before;
+            text += QLatin1Char('\n') + refusedText(info, w->vaultTyped);
+            return w->done(text, false);
+        }
+        const bool refusedHere = (st.state == State::Login || st.state == State::Password) &&
+                                 refusedNow(info, st);
+        QString text = QStringLiteral("%1: %2").arg(refusedHere ? QStringLiteral("login_refused") : stateName(st.state),
+                                                    st.prompt.isEmpty() ? QStringLiteral("(nothing yet)") : st.prompt);
+        if (!w->vaultTyped.isEmpty() && ok) text += QStringLiteral(" [logged in with the vault account \"%1\"]").arg(w->vaultTyped);
         if (!ok) {
             QStringList context = out.lines;
             if (!context.isEmpty()) context.removeLast();  // the prompt is above
@@ -1593,6 +1722,7 @@ void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
         }
         w->done(text, ok);
     };
+    if (answer == LoginResult::Refused) return finish(false);
     const bool timeUp = now >= w->deadline;
     switch (st.state) {
     case State::Ready:
@@ -1602,21 +1732,33 @@ void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
         if (now - w->started > 300 || timeUp) return finish(false);
         break;
     case State::Login:
-    case State::Password:
+    case State::Password: {
         if (quiet < promptSettleMs * 2 && !timeUp) break;
-        if (w->login && w->vaultTyped.isEmpty() && !info.vault.isEmpty() && info.access != Access::ReadOnly && !st.refused) {
-            w->vaultTyped = info.vault;
-            w->vaultAt = now;
-            m_host->vaultLogin(w->session, info.vault, [this, w](const QString &message, bool error) {
-                if (error) return w->done(message, false);
-                w->lastChange = QDateTime::currentMSecsSinceEpoch();
-                QTimer::singleShot(pollMs, m_context.get(), [this, w] { loginPoll(w); });
-            });
-            return;
+        if (w->vaultTyped.isEmpty()) {
+            w->info = sessionInfo(w->session);  // the vault account may have changed
+            const SessionInfo &info = w->info;
+            const QString device = deviceKey(info.target, info.saved, info.id);
+            // Never a refused account (now or before), never past the failure limit.
+            if (w->login && !info.vault.isEmpty() && info.access != Access::ReadOnly && !refusedNow(info, st) &&
+                loginBlocked(device).isEmpty()) {
+                w->vaultTyped = info.vault;
+                w->vaultAt = now;
+                const std::int64_t mark = t.cursorLine;
+                m_host->vaultLogin(w->session, info.vault, [this, w, mark](const QString &message, bool error) {
+                    if (error) return w->done(message, false);
+                    watchLogin(w->session, mark, w->vaultTyped);
+                    w->lastChange = QDateTime::currentMSecsSinceEpoch();
+                    QTimer::singleShot(pollMs, m_context.get(), [this, w] { loginPoll(w); });
+                });
+                return;
+            }
+            return finish(false);
         }
-        // After the user name, FastShell types the password when it is asked.
-        if (!w->vaultTyped.isEmpty() && !st.refused && now - w->vaultAt < 3000 && !timeUp) break;
+        // FastShell typed the account: the password follows the user name, then the
+        // device answers (a RADIUS server may take several seconds).
+        if (answer == LoginResult::Pending && now - w->vaultAt < loginAnswerMs && !timeUp) break;
         return finish(false);
+    }
     case State::Confirm:
     case State::Pager:
         if (quiet >= settleMs || timeUp) return finish(false);
@@ -1625,7 +1767,7 @@ void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
         // A console prints nothing until Enter ("Press RETURN to get started").
         if (w->wake && quiet >= 1500) {
             w->wake = false;
-            if (info.access != Access::ReadOnly) m_host->send(w->session, QByteArrayLiteral("\r"));
+            if (w->info.access != Access::ReadOnly) m_host->send(w->session, QByteArrayLiteral("\r"));
             break;
         }
         if (timeUp) return finish(false);
@@ -1633,6 +1775,198 @@ void Protocol::loginPoll(const std::shared_ptr<LoginWait> &w) {
     }
     if (timeUp) return finish(st.state == State::Ready);
     QTimer::singleShot(pollMs, m_context.get(), [this, w] { loginPoll(w); });
+}
+
+// --- failed logins ------------------------------------------------------------
+
+struct Protocol::LoginWatch {
+    std::int64_t mark = 0;     // the cursor line when FastShell typed the account
+    QString account;           // its name, or empty (the one the user picked)
+    QString device;
+    qint64 started = 0;
+    LoginResult result = LoginResult::Pending;
+    bool polling = false;
+};
+
+bool Protocol::refusedNow(const SessionInfo &info, const Status &st) const {
+    // Remembered for the pane's account, or on the screen. A refusal on the
+    // screen after a vault login FastShell followed is already remembered (and
+    // the user may have cleared it since, with a new password).
+    return !info.vaultRefused.isEmpty() || (st.refused && !m_logins.contains(info.id));
+}
+
+SessionInfo Protocol::sessionInfo(int session) const {
+    for (const SessionInfo &s : m_host->sessions()) {
+        if (s.id == session) return s;
+    }
+    return {};
+}
+
+void Protocol::watchLogin(int session, std::int64_t mark, const QString &account) {
+    auto watch = std::make_shared<LoginWatch>();
+    const SessionInfo info = sessionInfo(session);
+    watch->mark = mark;
+    watch->account = account;
+    watch->device = deviceKey(info.target, info.saved, session);
+    watch->started = QDateTime::currentMSecsSinceEpoch();
+    m_logins.insert(session, watch);
+    // Followed in the background too: a refusal is remembered even when the
+    // tool that typed the account has already returned.
+    watch->polling = true;
+    QTimer::singleShot(pollMs, m_context.get(), [this, session] { watchPoll(session); });
+}
+
+void Protocol::watchPoll(int session) {
+    const std::shared_ptr<LoginWatch> watch = m_logins.value(session);
+    if (!watch) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (checkLogin(session) != LoginResult::Pending || now - watch->started > 2 * qint64(loginAnswerMs)) {
+        watch->polling = false;
+        if (watch->result == LoginResult::Pending) m_logins.remove(session);  // no answer: forgotten
+        return;
+    }
+    QTimer::singleShot(std::max(pollMs, 200), m_context.get(), [this, session] { watchPoll(session); });
+}
+
+LoginResult Protocol::checkLogin(int session) {
+    const std::shared_ptr<LoginWatch> watch = m_logins.value(session);
+    if (!watch) return LoginResult::Pending;
+    if (watch->result != LoginResult::Pending) return watch->result;
+    Text t;
+    const bool known = m_host->text(session, watch->mark, 40, t);
+    const LoginResult result = known ? loginResult(t.lines, m_host->isRunning(session)) : LoginResult::Refused;
+    if (result == LoginResult::Pending) return result;
+    watch->result = result;
+    if (result == LoginResult::Refused) {
+        // Count it, remember the refused account for this device, tell the user.
+        QList<qint64> &times = m_failures[watch->device];
+        times << QDateTime::currentMSecsSinceEpoch();
+        while (times.size() > 50) times.removeFirst();
+        m_host->loginRefused(session, watch->account);
+        m_host->attention(session, watch->account.isEmpty()
+                                       ? QStringLiteral("the device refused the vault account: log in yourself, or update it in the Vault")
+                                       : QStringLiteral("the device refused the vault account \"%1\": log in yourself, or update it in the Vault")
+                                             .arg(watch->account));
+    } else {
+        m_failures.remove(watch->device);
+        m_host->loginAccepted(session, watch->account);
+    }
+    return result;
+}
+
+void Protocol::awaitLogin(int session, int timeoutMs, const std::function<void(LoginResult)> &done) {
+    const qint64 deadline = QDateTime::currentMSecsSinceEpoch() + timeoutMs;
+    auto step = std::make_shared<std::function<void()>>();
+    *step = [this, session, deadline, done, step] {
+        const LoginResult r = checkLogin(session);
+        if (r != LoginResult::Pending || QDateTime::currentMSecsSinceEpoch() >= deadline) {
+            done(r);
+            *step = nullptr;  // breaks the cycle
+            return;
+        }
+        QTimer::singleShot(pollMs, m_context.get(), [step] {
+            if (*step) (*step)();
+        });
+    };
+    (*step)();
+}
+
+int Protocol::recentFailures(const QString &device) const {
+    const auto it = m_failures.constFind(device);
+    if (it == m_failures.cend()) return 0;
+    const qint64 since = QDateTime::currentMSecsSinceEpoch() - loginFailureWindowMs;
+    return int(std::count_if(it->cbegin(), it->cend(), [since](qint64 t) { return t >= since; }));
+}
+
+QString Protocol::loginBlocked(const QString &device) const {
+    const int failed = recentFailures(device);
+    if (failed < maxLoginFailures) return {};
+    return QStringLiteral("%1 failed logins on this device in the last %2 minutes (limit %3): FastShell stops logging in "
+                          "and reconnecting here, so that the device does not block the access (FS switches block SSH "
+                          "5 minutes after 5 failures). Ask the user to log in themselves (wait_for_user), or to check "
+                          "the account; try again later.")
+        .arg(failed)
+        .arg(loginFailureWindowMs / 60000)
+        .arg(maxLoginFailures);
+}
+
+QString Protocol::refusedText(const SessionInfo &info, const QString &account) const {
+    const QString name = account.isEmpty() ? info.vault : account;
+    QString text = name.isEmpty() ? QStringLiteral("The device refused the vault account FastShell typed")
+                                  : QStringLiteral("The device refused the vault account \"%1\"").arg(name);
+    if (!info.vaultRefused.isEmpty() && (account.isEmpty() || account.compare(info.vault, Qt::CaseInsensitive) == 0)) {
+        text += QStringLiteral(" (refused here on %1)").arg(info.vaultRefused);
+    }
+    const int failed = recentFailures(deviceKey(info.target, info.saved, info.id));
+    text += QStringLiteral(". FastShell will not type it again on this device by itself: do not retry it. Ask the user to "
+                           "log in (wait_for_user), to choose another account (vault_login account=\"...\" opens the "
+                           "choice; vault_accounts finds one), or to update the account in FastShell's Vault (a new "
+                           "password clears the refusal).");
+    if (failed > 0) text += QStringLiteral(" Failed logins here: %1 of %2 before FastShell stops.").arg(failed).arg(maxLoginFailures);
+    return text;
+}
+
+QString Protocol::resolveAccount(const QString &words, QString *error) const {
+    if (words.isEmpty()) return {};
+    const QList<VaultAccount> accounts = m_host->vaultAccounts();
+    if (accounts.isEmpty()) return words;  // the host knows (or says there is none)
+    QList<search::Item> items;
+    items.reserve(accounts.size());
+    for (const VaultAccount &a : accounts) items.append({a.searchName, a.searchFolder, a.searchHost, a.searchOs, {}});
+    for (const VaultAccount &a : accounts) {
+        if (a.name.compare(words, Qt::CaseInsensitive) == 0) return a.name;
+    }
+    QList<int> tied;
+    const int picked = search::pick(words, items, &tied);
+    if (picked >= 0) return accounts.at(picked).name;
+    if (!tied.isEmpty()) {
+        QStringList names;
+        for (int i : tied.mid(0, 10)) names << accounts.at(i).name;
+        *error = QStringLiteral("%1 vault accounts match \"%2\": \"%3\". Give the exact name (vault_accounts lists them).")
+                     .arg(tied.size())
+                     .arg(words, names.join(QStringLiteral("\", \"")));
+        return {};
+    }
+    *error = QStringLiteral("No vault account matches \"%1\": call vault_accounts.").arg(words);
+    return {};
+}
+
+QJsonObject Protocol::vaultAccountsTool(const QJsonObject &args) const {
+    const QList<VaultAccount> accounts = m_host->vaultAccounts();
+    if (accounts.isEmpty()) {
+        return toolText(QStringLiteral("The vault is empty (or not available). The user can save accounts in FastShell's Vault "
+                                       "(right panel)."));
+    }
+    const QString filter = args.value(QStringLiteral("filter")).toString().trimmed().left(200);
+    const int limit = std::clamp(args.value(QStringLiteral("limit")).toInt(20), 1, 200);
+    QList<search::Item> items;
+    items.reserve(accounts.size());
+    for (const VaultAccount &a : accounts) items.append({a.searchName, a.searchFolder, a.searchHost, a.searchOs, {}});
+    const QList<int> found = search::rank(filter, items);
+    if (found.isEmpty()) {
+        return toolText(QStringLiteral("No vault account matches \"%1\" (%2 accounts). Words are searched in the name, user, "
+                                       "folders and the devices an account covers.")
+                            .arg(filter)
+                            .arg(accounts.size()),
+                        true);
+    }
+    QStringList out;
+    for (int i : found.mid(0, limit)) {
+        const VaultAccount &a = accounts.at(i);
+        QString line = QStringLiteral("\"%1\"").arg(a.name);
+        if (!a.user.isEmpty()) line += QStringLiteral(" user=%1").arg(a.user);
+        line += a.claude ? QStringLiteral(" claude=yes") : QStringLiteral(" claude=no");
+        if (!a.links.isEmpty()) {
+            line += QStringLiteral(" used for: %1").arg(a.links.mid(0, 8).join(QStringLiteral(", ")));
+            if (a.links.size() > 8) line += QStringLiteral(" (+%1)").arg(a.links.size() - 8);
+        }
+        if (!a.refused.isEmpty()) line += QStringLiteral(" REFUSED by: %1").arg(a.refused.join(QStringLiteral(", ")));
+        out << line;
+    }
+    if (found.size() > limit) out << QStringLiteral("... and %1 more: narrow the filter.").arg(found.size() - limit);
+    out << QStringLiteral("claude=yes: connect / vault_login type it on the devices it is used for. Others: vault_login "
+                          "account=\"name\" asks the user first.");
+    return toolText(out.join(QLatin1Char('\n')));
 }
 
 QJsonObject Protocol::listSaved(const QJsonObject &args) const {
@@ -1791,6 +2125,9 @@ void Protocol::connectMany(const QJsonObject &args, int maxTargets, const Connec
         if (it == open.cend() || it->access == Access::Hidden) {
             return connected({}, QStringLiteral("Unknown session %1: call list_sessions.").arg(sessionArg), true);
         }
+        if (const QString why = it->running ? QString() : loginBlocked(deviceKey(it->target, it->saved, it->id)); !why.isEmpty()) {
+            return connected({}, QStringLiteral("Session %1 not reconnected. state=login_blocked %2").arg(sessionArg).arg(why), true);
+        }
         targets->append({it->title, it->id, it->running ? QStringLiteral("reused") : QStringLiteral("reconnected"), !it->running, {},
                          it->running && it->access == Access::Ask});
     }
@@ -1822,7 +2159,13 @@ void Protocol::connectMany(const QJsonObject &args, int maxTargets, const Connec
                 if (!pane || (s.running && !pane->running) || (s.running == pane->running && s.id > pane->id)) pane = &s;
             }
         }
-        if (pane) {
+        // Too many failed logins on this device: no new connection (it would log in again).
+        const QString blocked = pane ? (pane->running ? QString() : loginBlocked(deviceKey(pane->target, pane->saved, pane->id)))
+                                     : !name.isEmpty() ? loginBlocked(deviceKey(saved.at(picked).target, name))
+                                                       : QString();
+        if (!blocked.isEmpty()) {
+            targets->append({pane ? pane->title : name, 0, {}, false, QStringLiteral("state=login_blocked ") + blocked, false});
+        } else if (pane) {
             targets->append({pane->title, pane->id, pane->running ? QStringLiteral("reused") : QStringLiteral("reconnected"),
                              !pane->running, {}, pane->running && pane->access == Access::Ask});
         } else if (!name.isEmpty()) {

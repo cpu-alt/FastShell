@@ -61,7 +61,34 @@ struct SessionInfo {
     // at a login prompt depends on them.
     QString vaultLinked;
     bool vaultAny = false;
+    // When the device refused the account in vault ("2026-12-09 14:02"), or
+    // empty: FastShell does not type a refused account again by itself.
+    QString vaultRefused;
 };
+
+// A vault account as Claude may see it: never a password.
+struct VaultAccount {
+    QString name;
+    QString user;
+    bool claude = false;      // Claude may log in with it where it is linked
+    QStringList links;        // "folder EMF/Switches", "A41-SW-03"...
+    QStringList refused;      // "10.1.4.42 (2026-12-09 14:02)"
+    // What a search looks into: the account name, its user, its folders and
+    // the devices it covers (names, addresses, systems).
+    QString searchName, searchFolder, searchHost, searchOs;
+};
+
+// After FastShell typed a vault account: what the device answered, read from
+// the lines since then (first = the prompt it answered, cursor line last).
+// Accepted: a command prompt came back. Refused: "Access denied", "% Login
+// invalid", "% Authentication failed"..., the login or password prompt asked
+// again, or the connection closed. Pending: no answer yet.
+enum class LoginResult { Pending, Accepted, Refused };
+LoginResult loginResult(const QStringList &since, bool running);
+
+// The device behind a pane or a saved session, to count failed logins and
+// remember refused accounts: the host / COM port, else the saved name.
+QString deviceKey(const QString &target, const QString &saved, int id = 0);
 
 // What a terminal is waiting for, read from its last lines.
 enum class State {
@@ -172,6 +199,14 @@ public:
     virtual void vaultLogin(int /*id*/, const QString & /*account*/, std::function<void(const QString &, bool)> done) {
         done(QStringLiteral("The vault is not available."), true);
     }
+    // The device refused / accepted the vault account FastShell typed in this
+    // pane (account: its name, or empty for the last one FastShell typed
+    // there). The host remembers the refusal per device and account, and
+    // forgets it after a successful login.
+    virtual void loginRefused(int /*id*/, const QString & /*account*/) {}
+    virtual void loginAccepted(int /*id*/, const QString & /*account*/) {}
+    // The vault accounts, without any secret (empty if there is no vault).
+    virtual QList<VaultAccount> vaultAccounts() const { return {}; }
     // Restarts a disconnected pane (same tab, same id). False if refused.
     virtual bool reconnect(int /*id*/) { return false; }
     // The pane is connected (cheaper than sessions() while waiting).
@@ -212,9 +247,16 @@ public:
     int baudListenMs = 1200;  // serial detect: listen this long at each speed
     int pollMs = 50;
     int interruptIntervalMs = 500;  // boot_interrupt: one BREAK / key this often
+    // Failed logins on one device within loginFailureWindowMs: at this many,
+    // FastShell stops (no vault login, no reconnection) until the window
+    // passes. FS switches block SSH 5 minutes after 5 failures.
+    int maxLoginFailures = 3;
+    qint64 loginFailureWindowMs = 15 * 60 * 1000;
+    int loginAnswerMs = 25000;  // after typing a vault account: wait this long for the answer
 
-    struct Wait;       // one command waiting for its output (McpProtocol.cpp)
-    struct LoginWait;  // connect: one pane waiting to be ready
+    struct Wait;        // one command waiting for its output (McpProtocol.cpp)
+    struct LoginWait;   // connect: one pane waiting to be ready
+    struct LoginWatch;  // a vault login waiting for the device's answer
 
 private:
     void callTool(const QString &name, const QJsonObject &args, const Done &done);
@@ -222,6 +264,9 @@ private:
     void sendAndWait(int session, const QByteArray &data, int waitMs, bool untilPromptGone,
                      const std::function<void(const QString &error, const QStringList &lines, bool finished)> &done);
     void poll(const std::shared_ptr<Wait> &wait);
+    // help: empties the command line back to prompt (Ctrl+U, then Backspaces
+    // for devices that ignore it). done(true) once the line is empty.
+    void clearHelpLine(int session, const QString &prompt, int typed, int attempt, const std::function<void(bool)> &done);
     // Like sendAndWait without sending: the output since mark (taken before
     // FastShell typed something), until it settles.
     void waitSince(int session, const Text &mark, int waitMs,
@@ -259,9 +304,31 @@ private:
     // boot_interrupt, once the user agreed.
     void interruptBoot(int session, int method, const QString &until, int timeoutMs, const Done &done);
 
+    // --- failed logins ---
+    SessionInfo sessionInfo(int session) const;
+    // The pane's vault account must not be typed: refused before, or a refusal on the screen.
+    bool refusedNow(const SessionInfo &info, const Status &st) const;
+    // FastShell typed a vault account in this pane (mark: the cursor line
+    // before): watch the answer, remember a refusal, count the failure.
+    void watchLogin(int session, std::int64_t mark, const QString &account);
+    // The answer to the last vault login of this pane (recorded once).
+    LoginResult checkLogin(int session);
+    void watchPoll(int session);
+    // Waits for the answer to the last vault login, at most timeoutMs.
+    void awaitLogin(int session, int timeoutMs, const std::function<void(LoginResult)> &done);
+    int recentFailures(const QString &device) const;
+    // Empty, or why FastShell stops logging in on this device (too many failures).
+    QString loginBlocked(const QString &device) const;
+    QString refusedText(const SessionInfo &info, const QString &account) const;
+    // vault_login / vault_accounts: an account name from words.
+    QString resolveAccount(const QString &words, QString *error) const;
+    QJsonObject vaultAccountsTool(const QJsonObject &args) const;
+
     Host *m_host;
     std::unique_ptr<QObject> m_context;  // timers die with the protocol
     QHash<int, std::int64_t> m_seen;      // per session: first line Claude has not read
+    QHash<int, std::shared_ptr<LoginWatch>> m_logins;  // per session: the last vault login
+    QHash<QString, QList<qint64>> m_failures;          // per device: failed logins (times)
 };
 
 // --- HTTP -------------------------------------------------------------------
