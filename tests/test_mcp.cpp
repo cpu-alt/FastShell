@@ -557,6 +557,7 @@ public:
     QSet<int> refuses;
     bool closeOnRefusal = false;
     bool reconnectAsksLogin = false;  // a reconnected pane starts at "login as:"
+    int spaces = 0;                   // --More-- answered
     // What FastShell told the host, and what the host remembers (like the vault).
     QStringList refusedLog, acceptedLog;
     QMap<int, QString> refusedOn;  // pane -> date the pane's account was refused
@@ -629,6 +630,11 @@ public:
             if (!atPassword) p.screen.last() += QString::fromUtf8(data.chopped(1));
             if (data == "show version\r") p.screen << QStringLiteral("Model of ") + p.title;
             if (data == "bad\r") p.screen << QStringLiteral("% Invalid input detected");
+            if (data == "show mac\r") {  // FS: the pager right after the output, on the same line
+                p.screen << QStringLiteral("0011.2233.4455 GigaEthernet0/1") << QStringLiteral("0011.2233.99A8 --More--");
+                ++p.revision;
+                return true;
+            }
             if (data == "enable\r") {
                 p.screen << QStringLiteral("Password:");
             } else if (atPassword) {
@@ -636,6 +642,11 @@ public:
             } else {
                 p.screen << (p.screen.last().startsWith(QLatin1String("SW#")) ? QStringLiteral("SW#") : QStringLiteral("SW>"));
             }
+            ++p.revision;
+        } else if (data == " " && mcp::endsWithPager(p.screen.last())) {  // the next page
+            ++spaces;
+            p.screen.last() = mcp::withoutPager(p.screen.last()) + QStringLiteral(" GigaEthernet0/2");
+            p.screen << QStringLiteral("SW>");
             ++p.revision;
         }
         return true;
@@ -877,13 +888,20 @@ TEST(Mcp, ConnectOpensAndLogsIn) {
     // A disconnected pane is reconnected in place.
     host.panes[101].running = false;
     EXPECT_TRUE(textOf(call(protocol, QStringLiteral("list_sessions"), {})).contains(QStringLiteral("state=disconnected")));
-    EXPECT_TRUE(textOf(call(protocol, QStringLiteral("run_commands"),
-                            {{QStringLiteral("session"), 101}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}}))
-                    .contains(QStringLiteral("connect session=101")));
     r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("session"), 101}});
     ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
     EXPECT_EQ(host.reconnects, 1);
     EXPECT_TRUE(textOf(r).contains(QStringLiteral("(reconnected) ready")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("device: A41-SW-03")));
+
+    // A command on a pane that dropped (idle timeout): reconnected first, then run.
+    host.panes[101].running = false;
+    r = call(protocol, QStringLiteral("run_commands"),
+             {{QStringLiteral("session"), 101}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.reconnects, 2);
+    EXPECT_TRUE(textOf(r).startsWith(QStringLiteral("[reconnected:")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of A41-SW-03")));
 
     EXPECT_TRUE(isError(call(protocol, QStringLiteral("connect"), {})));
     EXPECT_TRUE(isError(call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("nothing-like-it")}})));
@@ -1246,4 +1264,73 @@ TEST(Mcp, FindsVaultAccounts) {
     EXPECT_TRUE(isError(r));
     EXPECT_TRUE(textOf(r).contains(QStringLiteral("2 vault accounts match"))) << textOf(r).toStdString();
     EXPECT_EQ(host.vaultLogins, 1);
+}
+
+TEST(Mcp, PagerGluedToTheOutput) {
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral("--More--")));
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral(" --More-- ")));
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral("0011.2233.99A8 --More--")));
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral("r refreshing ip 10.1--More--")));
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral("  ---- More ----")));
+    EXPECT_TRUE(mcp::endsWithPager(QStringLiteral("<--- More --->")));
+    EXPECT_FALSE(mcp::endsWithPager(QStringLiteral("description More stuff")));
+    EXPECT_FALSE(mcp::endsWithPager(QStringLiteral("SW#")));
+    EXPECT_EQ(mcp::withoutPager(QStringLiteral("0011.2233.99A8 --More--")), QStringLiteral("0011.2233.99A8"));
+    EXPECT_EQ(mcp::terminalStatus({QStringLiteral("0011.2233.99A8 --More--")}, true).state, mcp::State::Pager);
+
+    app();
+    FleetHost host;
+    host.panes[1].title = QStringLiteral("A44-SW-02");
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 300;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+    const QJsonObject r = call(protocol, QStringLiteral("run_commands"),
+                               {{QStringLiteral("session"), 1}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show mac")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.spaces, 1);
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("GigaEthernet0/2"))) << textOf(r).toStdString();
+    EXPECT_FALSE(textOf(r).contains(QStringLiteral("More")));
+    EXPECT_FALSE(textOf(r).contains(QStringLiteral("Still running")));
+}
+
+TEST(Mcp, SessionByDeviceName) {
+    app();
+    FleetHost host;
+    host.panes[5].title = QStringLiteral("core-1");
+    host.panes[5].saved = QStringLiteral("core-1");
+    host.notesText = QStringLiteral("core-1 is the root bridge of VLAN 10\naccess switches run KT-NOS\nCORE-1: uplink on te1");
+    mcp::Protocol protocol(&host);
+    protocol.settleMs = 100;
+    protocol.promptSettleMs = 20;
+    protocol.pollMs = 10;
+
+    // A name instead of an id: the open pane.
+    QJsonObject r = call(protocol, QStringLiteral("run_commands"),
+                         {{QStringLiteral("session"), QStringLiteral("core 1")}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of core-1")));
+    EXPECT_EQ(host.opened, 0);
+    // Not open: connected first (with what Claude knows about it), then run.
+    r = call(protocol, QStringLiteral("run_commands"),
+             {{QStringLiteral("session"), QStringLiteral("core-2")}, {QStringLiteral("commands"), QJsonArray{QStringLiteral("show version")}}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_EQ(host.opened, 1);
+    EXPECT_TRUE(textOf(r).startsWith(QStringLiteral("[connected:")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Model of core-2")));
+    // An id from before a restart: the error says what is open and how to go on.
+    r = call(protocol, QStringLiteral("read_output"), {{QStringLiteral("session"), 99}});
+    EXPECT_TRUE(isError(r));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("Open now: 5 \"core-1\""))) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("session=\"<device name>\"")));
+    // Words that name nothing.
+    EXPECT_TRUE(isError(call(protocol, QStringLiteral("read_output"), {{QStringLiteral("session"), QStringLiteral("b22 firewall")}})));
+
+    // connect tells what Claude's notes say about the device.
+    r = call(protocol, QStringLiteral("connect"), {{QStringLiteral("name"), QStringLiteral("core-1")}});
+    ASSERT_FALSE(isError(r)) << textOf(r).toStdString();
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("device: core-1")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("- core-1 is the root bridge of VLAN 10")));
+    EXPECT_TRUE(textOf(r).contains(QStringLiteral("- CORE-1: uplink on te1")));
+    EXPECT_FALSE(textOf(r).contains(QStringLiteral("KT-NOS")));
 }

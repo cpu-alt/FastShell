@@ -65,6 +65,21 @@ QJsonObject toolError(const QString &text) {
     return toolText(text, true);
 }
 
+// A tool result with a note first ("[reconnected: ...]").
+std::function<void(const QJsonObject &)> withNote(const std::function<void(const QJsonObject &)> &done, const QString &note) {
+    return [done, note](const QJsonObject &result) {
+        QJsonObject out = result;
+        QJsonArray content = out.value(QStringLiteral("content")).toArray();
+        if (!content.isEmpty()) {
+            QJsonObject first = content.at(0).toObject();
+            first.insert(QStringLiteral("text"), note + QLatin1Char('\n') + first.value(QStringLiteral("text")).toString());
+            content[0] = first;
+            out.insert(QStringLiteral("content"), content);
+        }
+        done(out);
+    };
+}
+
 QJsonObject response(const QJsonValue &id, const QJsonObject &result) {
     return {{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id}, {QStringLiteral("result"), result}};
 }
@@ -92,7 +107,10 @@ QJsonObject arrayOfStrings(const QString &description) {
 }
 
 QJsonArray toolList() {
-    const QJsonObject session = prop("integer", QStringLiteral("Session id from list_sessions."));
+    const QJsonObject session{{QStringLiteral("type"), QJsonArray{QStringLiteral("integer"), QStringLiteral("string")}},
+                              {QStringLiteral("description"), QStringLiteral("Session id from list_sessions, or the device: its saved "
+                                                                             "name, words that find it (\"a41 sw3\") or its IP. A "
+                                                                             "closed or disconnected device is connected first.")}};
     const QJsonObject wait = prop("number", QStringLiteral("Max seconds per command (default 10, max 120). A command ends "
                                                            "as soon as the prompt is back."));
     const QJsonObject filter = prop("string", QStringLiteral("Optional regex (case-insensitive): keep only matching lines, "
@@ -352,8 +370,12 @@ const QString &instructions() {
         "the name in any order, like \"a41 sw3\", or the IP are enough; names=[...], folder=\"...\" or "
         "search=\"10.1.4.0/24\" for several, side by side): it reuses an open tab, reconnects a closed one or opens "
         "the saved session, logs in with the vault when the user allowed it, and returns the session id once the "
-        "prompt is ready. list_sessions shows the open terminals and their state; list_saved_sessions filter=\"...\" "
-        "finds devices among many (without a filter it may only list the folders).\n"
+        "prompt is ready, with what you know about the device (address, system, folder, your notes about it). "
+        "Every tool takes session=\"<device name or IP>\" as well as an id: FastShell finds the pane, or connects the "
+        "device first; a pane disconnected by an idle timeout is reconnected and logged in by itself before the "
+        "command, so never stop at \"disconnected\" or \"Unknown session\": give the device name. --More-- pages are "
+        "answered by FastShell. list_sessions shows the open terminals and their state; list_saved_sessions "
+        "filter=\"...\" finds devices among many (without a filter it may only list the folders).\n"
         "2. Inspect before acting: show commands with run_commands (several per call). To look at several devices, "
         "use run_on_sessions once instead of one call per device, and compare the results (versions, VLANs, "
         "neighbours, errors). When the CLI syntax is unknown (FS KT-NOS, FSOS, Cisco...), use help with a partial "
@@ -527,15 +549,13 @@ Status terminalStatus(const QStringList &tail, bool running) {
         QStringLiteral(R"((\[confirm\]|\[[^\]]{0,60}\]\s*\?|\((y|yes)\s*/\s*(n|no)[^)]*\)|\[(y|yes)\s*/\s*(n|no)\]|)"
                        R"(\?\s*\[[yn]\])\s*[:?]?$)"),
         QRegularExpression::CaseInsensitiveOption);
-    static const QRegularExpression pager(QStringLiteral(R"(^<?-{2,}\s*\(?More\b[^-]*-{2,}>?$)"),
-                                          QRegularExpression::CaseInsensitiveOption);
     if (!running) {
         s.state = State::Disconnected;
     } else if (isPasswordPrompt(t)) {
         s.state = State::Password;
     } else if (isUserPrompt(t)) {
         s.state = State::Login;
-    } else if (pager.match(t).hasMatch()) {
+    } else if (endsWithPager(t)) {
         s.state = State::Pager;
     } else if (question.match(t).hasMatch()) {
         s.state = State::Confirm;
@@ -573,6 +593,21 @@ bool isErrorLine(const QString &line) {
                        R"(n'est pas reconnu|command not found$|commandnotfoundexception)"),
         QRegularExpression::CaseInsensitiveOption);
     return re.match(line).hasMatch();
+}
+
+bool endsWithPager(const QString &line) {
+    static const QRegularExpression re(QStringLiteral(R"(<?-{2,}\s*\(?\s*More\b[^-\n]{0,24}-{2,}>?\s*$)"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    return line.size() < 400 && line.contains(QLatin1String("more"), Qt::CaseInsensitive) && re.match(line).hasMatch();
+}
+
+QString withoutPager(const QString &line) {
+    static const QRegularExpression re(QStringLiteral(R"(\s*<?-{2,}\s*\(?\s*More\b[^-\n]{0,24}-{2,}>?)"),
+                                       QRegularExpression::CaseInsensitiveOption);
+    if (!line.contains(QLatin1String("more"), Qt::CaseInsensitive)) return line;
+    QString out = line;
+    out.remove(re);
+    return out;
 }
 
 bool isLogLine(const QString &line) {
@@ -629,7 +664,7 @@ QString formatOutput(const QStringList &input, const Format &format) {
             ++logs;
             continue;
         }
-        QString line = maskSecrets(raw);
+        QString line = maskSecrets(withoutPager(raw));
         while (!line.isEmpty() && line.back().isSpace()) line.chop(1);
         if (first && !command.isEmpty() && line.endsWith(command)) {  // the echoed command
             first = false;
@@ -690,6 +725,8 @@ struct Protocol::Wait {
     bool untilPromptGone = false;
     bool startedAtPassword = false;  // wait_for_user started at a password prompt
     QRegularExpression until;        // wait_for: text to wait for (invalid = none)
+    std::uint64_t pagerRevision = 0; // the screen when FastShell last answered a --More--
+    int pages = 0;
     std::function<void(const QString &, const QStringList &, bool)> done;
 };
 
@@ -742,6 +779,8 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
                                     refusedHere ? QStringLiteral("login_refused") : stateName(st.state));
             if (!st.mode.isEmpty()) line += QLatin1Char('/') + st.mode;
             if (!prompt.isEmpty() && s.running) line += QStringLiteral(" prompt=\"%1\"").arg(prompt.left(80));
+            if (!s.target.isEmpty() && !s.title.contains(s.target)) line += QStringLiteral(" host=%1").arg(s.target);
+            if (!s.os.isEmpty()) line += QStringLiteral(" os=%1").arg(s.os);
             if (!s.vault.isEmpty()) line += QStringLiteral(" vault=\"%1\"").arg(s.vault);
             if (!s.vaultRefused.isEmpty()) line += QStringLiteral(" vault_refused=\"%1\"").arg(s.vaultRefused);
             if (const int failed = recentFailures(deviceKey(s.target, s.saved, s.id)); failed > 0) {
@@ -837,12 +876,56 @@ void Protocol::callTool(const QString &name, const QJsonObject &args, const Done
     }
 
     // --- tools on a session ---
-    const int session = args.value(QStringLiteral("session")).toInt(-1);
+    // session = an id, or the device (name, words, IP): an open pane of it, or
+    // connect first.
+    const QJsonValue sessionArg = args.value(QStringLiteral("session"));
+    bool numeric = sessionArg.isDouble();
+    int session = numeric ? sessionArg.toInt(-1) : sessionArg.toString().trimmed().toInt(&numeric);
+    if (!numeric) {
+        const QString device = sessionArg.toString().trimmed().left(200);
+        if (device.isEmpty()) return done(toolError(QStringLiteral("Give session: an id from list_sessions, or the device name.")));
+        QString error;
+        const int found = paneNamed(device, &error);
+        if (!error.isEmpty()) return done(toolError(error));
+        QJsonObject again = args;
+        if (found > 0) {
+            again.insert(QStringLiteral("session"), found);
+            return callTool(name, again, done);
+        }
+        // Not open: connect it (open, log in), then go on.
+        return connectMany({{QStringLiteral("name"), device}}, 1, [this, name, again, done](const QList<int> &ready, const QString &report, bool) mutable {
+            if (ready.isEmpty()) return done(toolError(report));
+            again.insert(QStringLiteral("session"), ready.first());
+            callTool(name, again, withNote(done, QStringLiteral("[connected: %1]").arg(report)));
+        });
+    }
     const QList<SessionInfo> all = m_host->sessions();
     const auto info = std::find_if(all.cbegin(), all.cend(), [session](const SessionInfo &s) { return s.id == session; });
     if (info == all.cend() || info->access == Access::Hidden) {
-        done(toolError(QStringLiteral("Unknown session %1: call list_sessions.").arg(session)));
+        QStringList open;
+        for (const SessionInfo &s : all) {
+            if (s.access == Access::Hidden) continue;
+            open << QStringLiteral("%1 \"%2\"%3").arg(s.id).arg(s.saved.isEmpty() ? s.title : s.saved,
+                                                         s.running ? QString() : QStringLiteral(" (disconnected)"));
+        }
+        done(toolError(QStringLiteral("Unknown session %1 (closed, or FastShell restarted). Open now: %2. Give session=\"<device "
+                                      "name>\" instead of an id: FastShell finds or connects it.")
+                           .arg(session)
+                           .arg(open.isEmpty() ? QStringLiteral("none") : open.mid(0, 20).join(QStringLiteral(", ")))));
         return;
+    }
+    // A disconnected pane (idle timeout of the device, reload...): reconnected and
+    // logged in before the command, once.
+    static const QStringList reconnectFirst{QStringLiteral("run_commands"), QStringLiteral("send_line"), QStringLiteral("help"),
+                                            QStringLiteral("send_keys")};
+    if (!info->running && reconnectFirst.contains(name) && !args.value(QStringLiteral("_reconnected")).toBool() &&
+        info->access != Access::ReadOnly) {
+        return connectMany({{QStringLiteral("session"), session}}, 1, [this, name, args, done](const QList<int> &ready, const QString &report, bool) {
+            if (ready.isEmpty()) return done(toolError(report));
+            QJsonObject again = args;
+            again.insert(QStringLiteral("_reconnected"), true);
+            callTool(name, again, withNote(done, QStringLiteral("[reconnected: %1]").arg(report)));
+        });
     }
     Format format;
     format.filter = args.value(QStringLiteral("filter")).toString();
@@ -1570,6 +1653,18 @@ void Protocol::poll(const std::shared_ptr<Wait> &w) {
     const bool changed = w->lastRevision != w->revision;
     const qint64 quiet = now - w->lastChange;
     const bool prompt = isCommandPrompt(cursor) && (t.cursorLine > w->start || w->untilPromptGone);
+    // A command output stopped on --More-- (the pane may not skip it by itself,
+    // or the pager is glued to the output): the next page, until the prompt.
+    const bool plainCommand = !w->untilPromptGone && (!w->until.isValid() || w->until.pattern().isEmpty());
+    if (plainCommand && changed && endsWithPager(cursor) && quiet >= promptSettleMs && t.revision != w->pagerRevision &&
+        w->pages < 2000 && now - w->started < w->waitMs) {
+        w->pagerRevision = t.revision;
+        ++w->pages;
+        m_host->send(w->session, QByteArrayLiteral(" "));
+        w->lastChange = now;
+        QTimer::singleShot(pollMs, m_context.get(), [this, w] { poll(w); });
+        return;
+    }
     bool finished;
     if (w->until.isValid() && !w->until.pattern().isEmpty()) {
         // wait_for: the text shows in the new output.
@@ -1906,6 +2001,73 @@ QString Protocol::refusedText(const SessionInfo &info, const QString &account) c
     return text;
 }
 
+QString Protocol::deviceContext(const SessionInfo &info) const {
+    const QString name = info.saved.isEmpty() ? info.title : info.saved;
+    QStringList facts;
+    if (!info.target.isEmpty() && !name.contains(info.target)) facts << info.target;
+    if (!info.os.isEmpty()) facts << info.os;
+    if (!info.folder.isEmpty()) facts << QStringLiteral("folder %1").arg(info.folder);
+    QString text = QStringLiteral("device: %1%2").arg(name, facts.isEmpty() ? QString() : QStringLiteral(" (%1)").arg(facts.join(QStringLiteral(", "))));
+    // Claude's notes about it: the lines that name the device or its address.
+    QStringList about;
+    int more = 0;
+    const QString notes = m_host->notes();
+    if (!notes.isEmpty() && !name.isEmpty()) {
+        const QString shortName = name.section(QLatin1Char(' '), 0, 0);  // "A41-SW-03 (10.1.4.22)" -> "A41-SW-03"
+        for (const QString &raw : notes.split(QLatin1Char('\n'), Qt::SkipEmptyParts)) {
+            const QString line = raw.trimmed();
+            bool hit = search::score(shortName, {line, {}, {}, {}, {}}) >= 60;
+            if (!hit && !info.target.isEmpty()) {
+                const qsizetype at = line.indexOf(info.target);
+                const qsizetype end = at + info.target.size();
+                hit = at >= 0 && (at == 0 || !line.at(at - 1).isDigit()) && (end >= line.size() || !line.at(end).isDigit());
+            }
+            if (!hit) continue;
+            if (about.size() < 5) about << QStringLiteral("  - ") + line.left(200);
+            else ++more;
+        }
+    }
+    if (!about.isEmpty()) {
+        text += QStringLiteral("\nyour notes about it:\n") + about.join(QLatin1Char('\n'));
+        if (more > 0) text += QStringLiteral("\n  (+%1 more: notes action=read)").arg(more);
+    }
+    return text;
+}
+
+int Protocol::paneNamed(const QString &query, QString *error) const {
+    const QList<SessionInfo> open = m_host->sessions();
+    const QList<SavedSession> saved = m_host->savedSessions();
+    QList<int> tied;
+    const int picked = search::pick(query, savedItems(saved), &tied);
+    if (picked < 0 && !tied.isEmpty()) {
+        QStringList names;
+        for (int i : tied.mid(0, 10)) names << saved.at(i).name;
+        *error = QStringLiteral("%1 saved sessions match \"%2\": \"%3\". Give the exact name or the session id.")
+                     .arg(tied.size())
+                     .arg(query, names.join(QStringLiteral("\", \"")));
+        return 0;
+    }
+    const QString name = picked >= 0 ? saved.at(picked).name : QString();
+    const SessionInfo *pane = nullptr;
+    int best = 0;
+    for (const SessionInfo &s : open) {
+        if (s.access == Access::Hidden) continue;
+        // The pane of that saved session; without one, a pane whose title or host it names.
+        const int score = !name.isEmpty() ? (s.saved.compare(name, Qt::CaseInsensitive) == 0 ? 100 : 0)
+                                          : search::score(query, {s.saved.isEmpty() ? s.title : s.saved, {}, s.target, {}, s.kind});
+        if (score < 60) continue;
+        if (!pane || score > best || (score == best && ((s.running && !pane->running) || (s.running == pane->running && s.id > pane->id)))) {
+            pane = &s;
+            best = score;
+        }
+    }
+    if (pane) return pane->id;
+    if (name.isEmpty()) {
+        *error = QStringLiteral("No open terminal or saved session matches \"%1\": call list_saved_sessions filter=\"...\".").arg(query);
+    }
+    return 0;
+}
+
 QString Protocol::resolveAccount(const QString &words, QString *error) const {
     if (words.isEmpty()) return {};
     const QList<VaultAccount> accounts = m_host->vaultAccounts();
@@ -2208,8 +2370,9 @@ void Protocol::connectMany(const QJsonObject &args, int maxTargets, const Connec
             const Target t = targets->at(i);
             if (t.id <= 0) continue;
             const QString head = targets->size() > 1 ? QStringLiteral("\"%1\": ").arg(t.label) : QString();
-            settleLogin(t.id, login && !t.askLogin, timeoutMs, [i, t, head, results, left, ready, report](const QString &text, bool ok) {
-                (*results)[i] = head + QStringLiteral("session %1 (%2) %3").arg(t.id).arg(t.how, text);
+            settleLogin(t.id, login && !t.askLogin, timeoutMs, [this, i, t, head, results, left, ready, report](const QString &text, bool ok) {
+                (*results)[i] = head + QStringLiteral("session %1 (%2) %3").arg(t.id).arg(t.how, text) + QLatin1Char('\n') +
+                                deviceContext(sessionInfo(t.id));
                 if (ok) *ready << t.id;
                 if (--*left == 0) report();
             });

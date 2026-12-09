@@ -19,6 +19,7 @@
 #include <algorithm>
 
 #include "app/KeyMapper.h"
+#include "app/McpProtocol.h"
 #include "app/Style.h"
 #include "app/TextSafety.h"
 #include "net/SerialBackend.h"
@@ -226,13 +227,12 @@ void TerminalView::answerPager() {
     if (m_finished || m_screen->altScreen()) return;  // never inside less, vim...
     const std::int64_t line = m_screen->screenTopLine() + m_screen->cursorRow();
     const int column = m_screen->cursorColumn();
-    if (column <= 0 || column > 60) return;
+    if (column <= 0) return;
     const QString text = toQString(m_screen->text(line, 0, line, column - 1)).trimmed();
     // Cisco/FS "--More--", " --More-- ", Huawei "---- More ----", "<--- More --->",
-    // "-- More --" (with or without a percentage).
-    static const QRegularExpression pager(QStringLiteral(R"(^<?-{2,}\s*\(?More\b[^-]*-{2,}>?$)"),
-                                          QRegularExpression::CaseInsensitiveOption);
-    if (!pager.match(text).hasMatch()) return;
+    // "-- More --" (with or without a percentage), also right after the output
+    // on the same line ("...99A8.3773 --More--").
+    if (!mcp::endsWithPager(text)) return;
     if (m_pagerLine == line && m_pagerRevision == m_screen->revision()) return;  // already answered
     m_pagerLine = line;
     m_pagerRevision = m_screen->revision();

@@ -309,11 +309,32 @@ mcp::Access MainWindow::claudeAccess(TerminalView *view) const {
 
 int MainWindow::claudeId(TerminalView *view) const {
     QVariant v = view->property(IdProperty);
-    if (!v.isValid()) {
-        v = ++m_claudeNextId;
-        view->setProperty(IdProperty, v);
+    if (v.isValid()) return v.toInt();
+    // Stable ids: a saved session gets the same id as last time (also after a
+    // restart of FastShell), so that "session 10" Claude still holds keeps
+    // naming the same device. Never an id another device had: a counter kept
+    // in the settings.
+    QSettings settings;
+    QVariantMap ids = settings.value(QStringLiteral("claude/ids")).toMap();
+    m_claudeNextId = std::max(m_claudeNextId, settings.value(QStringLiteral("claude/nextId"), 0).toInt());
+    const QString saved = m_sessions.value(view).id;
+    int id = saved.isEmpty() ? 0 : ids.value(saved).toInt();
+    if (id > 0) {
+        for (TerminalView *other : allViews()) {
+            if (other != view && other->property(IdProperty).toInt() == id) id = 0;  // that device is open twice
+        }
     }
-    return v.toInt();
+    if (id <= 0) {
+        id = ++m_claudeNextId;
+        settings.setValue(QStringLiteral("claude/nextId"), m_claudeNextId);
+        if (!saved.isEmpty()) {
+            if (ids.size() > 2000) ids.clear();  // old devices: start again
+            ids.insert(saved, id);
+            settings.setValue(QStringLiteral("claude/ids"), ids);
+        }
+    }
+    view->setProperty(IdProperty, id);
+    return id;
 }
 
 TerminalView *MainWindow::claudeView(int id) const {
@@ -343,6 +364,10 @@ QList<mcp::SessionInfo> MainWindow::sessions() const {
         const SessionInfo &info = m_sessions.value(v);
         if (!info.id.isEmpty()) s.saved = info.name;
         s.target = info.type == SessionInfo::Type::Serial ? info.serialPort : info.host;
+        if (!info.id.isEmpty()) {
+            s.folder = info.folder;
+            s.os = info.os;
+        }
         if (const vault::Entry *e = vaultEntryFor(v, true)) {
             s.vault = e->name;
             if (const QString when = m_vault->refusedOn(e->id, vaultDevice(v)); !when.isEmpty()) s.vaultRefused = vault::shortDate(when);

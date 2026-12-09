@@ -227,6 +227,19 @@ l'app Claude du PC, Claude sur claude.ai.
   accord…), au lieu de laisser Claude deviner ou relire en boucle.
 - **Déconnexion** : une attente (`wait_for_user`, `wait_for`, une commande) s'arrête dès que la
   connexion tombe, avec les dernières lignes (« Access denied », « Connection closed »…).
+- **Reconnexion automatique** : un panneau fermé par l'équipement (délai d'inactivité, reload…) est
+  reconnecté et reconnecté au coffre **avant** la commande suivante (`run_commands`, `send_line`,
+  `help`, `send_keys`) ; le résultat commence par `[reconnected: …]`. Jamais au-delà de la limite
+  d'échecs de login.
+- **Par nom plutôt que par numéro** : partout où un outil demande `session`, Claude peut donner le
+  nom de l'appareil, des mots qui le trouvent (`a41 sw3`) ou son IP. FastShell prend l'onglet
+  ouvert, sinon il connecte l'appareil d'abord (`[connected: …]`). Les numéros restent les mêmes
+  pour une session enregistrée, même après un redémarrage de FastShell ; un numéro inconnu renvoie
+  la liste de ce qui est ouvert au lieu d'un simple « Unknown session ».
+- **`--More--`** : FastShell passe lui-même les pages d'une commande, même quand le `--More--` est
+  collé à la fin d'une ligne (table MAC des FS : `…99A8.3773 --More--`), et le retire de la sortie.
+- **Contexte de l'appareil** : `connect` rappelle à Claude l'adresse, le système, le dossier et les
+  lignes de ses notes qui parlent de cet appareil (nom ou IP) ; `list_sessions` montre `host=` et `os=`.
 - **`enable`, `su`, `sudo`** dans un lot de `run_commands` : si le panneau a un compte du coffre
   autorisé pour Claude, FastShell répond lui-même à l'invite de mot de passe (le mot de passe
   *enable* du compte s'il en a un, sinon celui du login) et le lot continue. Sinon le lot s'arrête

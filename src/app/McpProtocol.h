@@ -56,6 +56,8 @@ struct SessionInfo {
     QString detail; // serial line settings ("COM4 9600 8N1"), or empty
     QString saved;  // saved session name (empty for a quick connection)
     QString target; // host or COM port, for matching a name
+    QString folder; // saved session folder ("EMF/Switches/A41"), or empty
+    QString os;     // system of the saved session ("fs", "cisco"...), or empty
     // A vault account linked here that Claude may not use yet (name), and
     // whether the vault has accounts at all: the next step offered to Claude
     // at a login prompt depends on them.
@@ -145,6 +147,11 @@ bool isErrorLine(const QString &line);
 // A syslog message printed on the console: "*Nov 30 08:21:30.675: %LINK-3-UPDOWN: ...",
 // "29-Nov-2026 18:34:27 %STP-W-PORTSTATUS: ...", "%SYS-5-CONFIG_I: ...".
 bool isLogLine(const QString &line);
+// The line ends with a pager prompt: Cisco / FS "--More--" (also glued to the
+// output: "...99A8.3773 --More--"), Huawei "---- More ----", "<--- More --->".
+bool endsWithPager(const QString &line);
+// The line without its pager prompts.
+QString withoutPager(const QString &line);
 // Replaces secret values ("password 7 0822..", "secret 5 $1$..", "community
 // public", "key 7 xx", "Password: xyz") by ********.
 QString maskSecrets(const QString &line);
@@ -322,6 +329,12 @@ private:
     QString refusedText(const SessionInfo &info, const QString &account) const;
     // vault_login / vault_accounts: an account name from words.
     QString resolveAccount(const QString &words, QString *error) const;
+    // The open pane a device name, words or IP name (0 if none is open; error
+    // set when the words are ambiguous or name nothing at all).
+    int paneNamed(const QString &query, QString *error) const;
+    // What Claude should know about the device of a pane: name, address,
+    // system, folder, and the lines of Claude's notes that name it.
+    QString deviceContext(const SessionInfo &info) const;
     QJsonObject vaultAccountsTool(const QJsonObject &args) const;
 
     Host *m_host;
