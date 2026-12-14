@@ -35,6 +35,11 @@ d'installer quoi que ce soit.
   `& "$env:LOCALAPPDATA\Programs\FastShell\install.ps1" -Uninstall`. Vos sessions sont conservées.
 - **Sans installer** : télécharger le `.zip` de la dernière release, le décompresser et lancer
   `FastShell.exe`.
+- **Version portable (disque D:, clé USB)** : décompresser le `.zip` où l'on veut (par exemple
+  `D:\FastShell`) et créer à côté de `FastShell.exe` un fichier vide nommé `portable`. Sessions,
+  coffre et réglages vont alors dans le dossier `data\` à côté de l'exe : rien dans `%APPDATA%`
+  ni dans le registre. Pour reprendre ses sessions : *export* depuis la version installée, puis
+  *import* dans la version portable.
 
 ## Fonctionnalités
 
@@ -49,7 +54,7 @@ d'installer quoi que ce soit.
 | **Fichiers** | Explorateur SFTP intégré : glisser-déposer depuis l'Explorateur Windows, transferts en parallèle. |
 | **Sécurité** | Mots de passe chiffrés par Windows (DPAPI), exports chiffrés en AES-256-GCM, mises à jour vérifiées par SHA-256. Voir [SECURITY.md](SECURITY.md). |
 | **Rapide** | Analyseur de terminal en C++20 (~100 Mio/s), rendu limité à la fréquence de l'écran, historique de 20 000 lignes. |
-| **Portable** | `FastShell.exe --data-dir D:\mes-sessions` garde tout dans un dossier (clé USB). |
+| **Portable** | Un fichier `portable` à côté de l'exe (ou `--data-dir D:\mes-sessions`) garde tout dans un dossier, sans toucher à `%APPDATA%`. |
 
 Le guide complet est dans [docs/guide.md](docs/guide.md) : sessions, profils d'équipement,
 export / import, écran partagé, port série, RDP, raccourcis clavier.

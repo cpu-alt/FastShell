@@ -70,6 +70,15 @@ void migrateFromOldNames() {
     }
 }
 
+// Portable copy (e.g. on D:): a file named "portable" next to FastShell.exe
+// keeps sessions and settings in the "data" folder beside it, never in
+// %APPDATA% or the registry. Empty when there is no such file.
+QString portableDataDir() {
+    const QString exeDir = QCoreApplication::applicationDirPath();
+    if (!QFile::exists(exeDir + QStringLiteral("/portable"))) return {};
+    return exeDir + QStringLiteral("/data");
+}
+
 // "--mcp-stdio [--data-dir DIR]": bridge for the Claude desktop app, without
 // any window (see McpStdioBridge.h).
 int runStdioBridge(int argc, char *argv[]) {
@@ -77,6 +86,10 @@ int runStdioBridge(int argc, char *argv[]) {
     QCoreApplication::setOrganizationName(QStringLiteral("EMF NET"));
     QCoreApplication::setApplicationName(QStringLiteral("FastShell"));
     const QStringList args = QCoreApplication::arguments();
+    if (const QString portable = portableDataDir(); !portable.isEmpty()) {
+        QSettings::setDefaultFormat(QSettings::IniFormat);
+        QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, portable);
+    }
     for (qsizetype i = 1; i < args.size(); ++i) {
         QString dir;
         if (args.at(i) == QLatin1String("--data-dir") && i + 1 < args.size()) {
@@ -151,10 +164,11 @@ int main(int argc, char *argv[]) {
                                  QStringLiteral("user@host[:port], telnet host, rdp host, \"COM3 115200\" or local"));
     parser.process(app);
 
-    if (parser.isSet(dataDir)) {
+    const QString portable = portableDataDir();
+    if (parser.isSet(dataDir) || !portable.isEmpty()) {
         // Portable: settings in an .ini file and sessions in that folder; the
         // installed copy's data (registry, %APPDATA%) is left untouched.
-        const QString dir = QDir(parser.value(dataDir)).absolutePath();
+        const QString dir = QDir(parser.isSet(dataDir) ? parser.value(dataDir) : portable).absolutePath();
         QDir().mkpath(dir);
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, dir);
