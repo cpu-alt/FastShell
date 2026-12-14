@@ -66,7 +66,9 @@ export / import, écran partagé, port série, RDP, raccourcis clavier.
 
 ## Contribuer
 
-Compiler, lancer les tests et publier une version : [docs/development.md](docs/development.md).
+Compiler, tester et empaqueter en une commande (MSYS2 requis) : `.\tools\build.ps1`.
+Détails et publication d'une version : [docs/development.md](docs/development.md).
+Reprendre le projet (nouvelle équipe) : [docs/reprise.md](docs/reprise.md).
 Signaler une faille de sécurité : [SECURITY.md](SECURITY.md).
 
 ## Licence et crédits

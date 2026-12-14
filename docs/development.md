@@ -2,6 +2,11 @@
 
 Retour à la [présentation](../README.md).
 
+Le plus simple : `.\tools\build.ps1` dans PowerShell installe les paquets MSYS2 manquants,
+compile, lance les tests et crée le paquet (options `-SkipTests`, `-NoPackage`, `-Clean`,
+`-Install`). Les étapes ci-dessous font la même chose à la main. Reprise du projet par une
+nouvelle équipe : [reprise.md](reprise.md).
+
 ## Compiler sous Windows (MSYS2)
 
 Installer [MSYS2](https://www.msys2.org), puis dans le terminal **UCRT64** :

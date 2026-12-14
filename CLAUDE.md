@@ -27,6 +27,9 @@ cmake --build build                                        # doit finir sans war
 ./build/tests/fastshell_session_tests.exe    # sessions, import/export, sécurité appli, mises à jour
 ```
 
+Depuis PowerShell, `.\tools\build.ps1` fait tout (paquets MSYS2, build, tests, paquet dans `package/`).
+Copie de l'école : GitLab `EMF-Informatique/Production/interne/emfnet/fastshell` (voir `docs/reprise.md`).
+
 - Le build doit rester **sans aucun warning** (`-Wall -Wextra -Wpedantic`, dont `-Wbidi-chars`),
   hors le message `lto-wrapper` de LTO.
 - Le benchmark de l'analyseur doit rester vers ~100 Mio/s (le test exige seulement > 20).
@@ -84,8 +87,10 @@ src/app/       MainWindow, TabPage, TerminalView, SessionStore (JSON + DPAPI, im
                et recovery_procedure), SerialTools (lisibilité d'une sortie, BaudDetector : vitesse série
                détectée, testé ; menu Serial speed, outil MCP serial, onglet COM réutilisé)
 tests/         GoogleTest (dont test_security, test_app_security, test_update, test_ssh_login)
-tools/         package.sh (paquet de release), make_icon.cpp (assets/fastshell.ico + docs/logo.png)
-docs/          guide.md, development.md, security-audit.md, screenshot.png
+tools/         package.sh (paquet de release), build.ps1 (tout en une commande depuis PowerShell),
+               make_icon.cpp (assets/fastshell.ico + docs/logo.png)
+docs/          guide.md, development.md, reprise.md (passation à l'école, GitLab EMF),
+               security-audit.md, screenshot.png
 ```
 
 Données utilisateur : `%APPDATA%\EMF NET\FastShell\sessions.json` (+ QSettings sous

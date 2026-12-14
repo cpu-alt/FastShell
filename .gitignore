@@ -3,3 +3,4 @@ dist/
 .cache/
 compile_commands.json
 *.zip
+package/
